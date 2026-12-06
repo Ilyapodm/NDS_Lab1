@@ -1,15 +1,31 @@
 #pragma once
 
+#include <concepts>
+#include <cstddef>
 #include <memory>
 #include <utility>
 
-template <typename T>
-struct Node{
-    T value;
-    std::unique_ptr<Node> left{nullptr}; 
-    std::unique_ptr<Node> right{nullptr};
+namespace avl_detail {
 
+struct Empty {};
+
+template <typename Key>
+concept DefaultOrdered = requires(const Key& left, const Key& right) {
+    { left < right } -> std::convertible_to<bool>;
+};
+
+}  // namespace avl_detail
+
+template <typename Key, typename Value>
+struct Node {
+    Key key;
+    [[no_unique_address]] Value value; // TODO зачем [[no_unique_address]]
+    std::unique_ptr<Node> left;
+    std::unique_ptr<Node> right;
     std::size_t height = 1;
 
-    explicit Node(T val) : value{std::move(val)} {}
+    template <typename K, typename V>
+        requires std::constructible_from<Key, K&&> && std::constructible_from<Value, V&&>
+    Node(K&& key, V&& value)
+        : key(std::forward<K>(key)), value(std::forward<V>(value)) {}  // std::forward saves the category of the origin args
 };

@@ -4,8 +4,8 @@
 
 #include <ostream>
 
-template <typename T, typename Compare>
-std::ostream& operator<<(std::ostream& output, const Set<T, Compare>& set) {
+template <serialization::Writable T>
+std::ostream& operator<<(std::ostream& output, const Set<T>& set) {
     output << '{';
     bool first = true;
     set.for_each([&](const T& value) {

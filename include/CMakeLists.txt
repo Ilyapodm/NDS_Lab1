@@ -2,7 +2,7 @@ add_library(nds_lab1_avl_tree INTERFACE)
 
 target_include_directories(nds_lab1_avl_tree INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
-target_compile_features(nds_lab1_avl_tree INTERFACE cxx_std_20)
+target_compile_features(nds_lab1_avl_tree INTERFACE cxx_std_23)
 
 add_library(nds_lab1_set INTERFACE)
 

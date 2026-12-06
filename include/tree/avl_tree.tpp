@@ -1,9 +1,7 @@
 #pragma once
 
-#include "tree/avl_tree.hpp"
-
+#include "avl_tree.hpp"
 #include "containers/queue.hpp"
-#include "serialization/serialization_utils.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -12,31 +10,41 @@
 #include <stdexcept>
 #include <utility>
 
-template <typename T, typename Compare>
-AVLTree<T, Compare>::AVLTree(Compare comp) : comp_(std::move(comp)) {}
+template <typename Key, typename Value>
+AVLTree<Key, Value>::AVLTree() requires avl_detail::DefaultOrdered<Key>
+    : AVLTree(comparator_type{std::less<Key>{}}) {}
 
-template <typename T, typename Compare>
-AVLTree<T, Compare>::AVLTree(const AVLTree& other)
-        : comp_(other.comp_)
-        , root_(clone(other.root_))
-        , size_(other.size_)
-    {}
+template <typename Key, typename Value>
+AVLTree<Key, Value>::AVLTree(comparator_type comp) : comp_(std::move(comp)) {
+    if (!comp_) {
+        throw std::invalid_argument("empty comparator");
+    }
+}
 
-template <typename T, typename Compare>
-AVLTree<T, Compare>::AVLTree(const AVLTree& other, Compare comp)
-    : comp_(std::move(comp)), root_(clone(other.root_)), size_(other.size_) {}
+template <typename Key, typename Value>
+AVLTree<Key, Value>::AVLTree(unconfigured_tag) noexcept {}
 
-template <typename T, typename Compare>
-AVLTree<T, Compare>::AVLTree(AVLTree&& other)
-    noexcept(std::is_nothrow_copy_constructible_v<Compare>) // conditional noexcept
-    // copy the comparator before taking ownership so a failed copy leaves other intact
-        : comp_(other.comp_)  // no difference between copy and move to std::less
-        , root_(std::move(other.root_))
-        , size_(std::exchange(other.size_, 0))  
-    {}
+template <typename Key, typename Value>
+AVLTree<Key, Value>::AVLTree(const AVLTree& other) requires (copyable)
+    : comp_(other.comp_), root_(clone(other.root_)), size_(other.size_) {}
 
-template <typename T, typename Compare>
-AVLTree<T, Compare>& AVLTree<T, Compare>::operator=(const AVLTree& other) {
+template <typename Key, typename Value>
+AVLTree<Key, Value>::AVLTree(const AVLTree& other, comparator_type comp) requires (copyable)
+    : AVLTree(std::move(comp)) {
+    root_ = clone(other.root_);
+    size_ = other.size_;
+}
+
+template <typename Key, typename Value>
+AVLTree<Key, Value>::AVLTree(AVLTree&& other) noexcept
+    : comp_(std::move(other.comp_)), root_(std::move(other.root_)),
+      size_(std::exchange(other.size_, 0)) {
+    // A moved std::function has unspecified contents; enforce our empty-source contract.
+    other.comp_ = nullptr;
+}
+
+template <typename Key, typename Value>
+AVLTree<Key, Value>& AVLTree<Key, Value>::operator=(const AVLTree& other) requires copyable {
     if (this != &other) {
         AVLTree copy(other);
         swap_state(copy);
@@ -44,60 +52,119 @@ AVLTree<T, Compare>& AVLTree<T, Compare>::operator=(const AVLTree& other) {
     return *this;
 }
 
-template <typename T, typename Compare>
-AVLTree<T, Compare>& AVLTree<T, Compare>::operator=(AVLTree&& other) noexcept {
+template <typename Key, typename Value>
+AVLTree<Key, Value>& AVLTree<Key, Value>::operator=(AVLTree&& other) noexcept {
     if (this != &other) {
+        // Swap matching comparator/root pairs without copying either comparator.
         swap_state(other);
         other.clear();
+        other.comp_ = nullptr;
     }
     return *this;
 }
 
-template <typename T, typename Compare>
-void AVLTree<T, Compare>::swap_state(AVLTree& other) noexcept {
-    // commit the comparator and its matching tree without an exception between them
-    static_assert(std::is_nothrow_swappable_v<Compare>,
-                  "AVLTree assignment requires a noexcept swap for Compare");
-    using std::swap;
-    swap(comp_, other.comp_);
-    swap(root_, other.root_);
-    swap(size_, other.size_);
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::swap_state(AVLTree& other) noexcept {
+    comp_.swap(other.comp_);
+    root_.swap(other.root_);
+    std::swap(size_, other.size_);
 }
 
-template <typename T, typename Compare>
-typename AVLTree<T, Compare>::node_link AVLTree<T, Compare>::clone(const node_link& link) {
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::require_comparator() const {
+    if (!comp_) {
+        throw std::logic_error("container has no comparator; call set_comparator after moving");
+    }
+}
+
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::set_comparator(comparator_type comp) {
+    if (comp_) {
+        throw std::logic_error("comparator is already installed");
+    }
+    if (!comp) {
+        throw std::invalid_argument("empty comparator");
+    }
+    comp_.swap(comp);
+}
+
+template <typename Key, typename Value>
+const typename AVLTree<Key, Value>::comparator_type&
+AVLTree<Key, Value>::key_comp() const noexcept {
+    return comp_;
+}
+
+template <typename Key, typename Value>
+AVLTree<Key, Value> AVLTree<Key, Value>::empty_like() const {
+    AVLTree result(unconfigured_tag{});
+    result.comp_ = comp_;
+    return result;
+}
+
+template <typename Key, typename Value>
+typename AVLTree<Key, Value>::node_link
+AVLTree<Key, Value>::clone(const node_link& link) requires copyable {
     if (!link) {
         return nullptr;
     }
-
-    const Node<T>& node = *link;
-    auto copy = std::make_unique<Node<T>>(node.value);  // make_unique uses explicit constructor, OK
+    const node_type& node = *link;
+    auto copy = std::make_unique<node_type>(node.key, node.value);
     copy->left = clone(node.left);
     copy->right = clone(node.right);
     copy->height = node.height;
     return copy;
 }
 
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::insert(const T& value) {
-    if (!insert_impl(root_, value)) {
+template <typename Key, typename Value>
+std::size_t AVLTree<Key, Value>::count_nodes(const node_link& link) noexcept {
+    return link ? 1 + count_nodes(link->left) + count_nodes(link->right) : 0;
+}
+
+template <typename Key, typename Value>
+template <typename K, typename V>
+    requires std::constructible_from<Key, K&&>
+          && std::convertible_to<K&, const Key&>
+          && std::constructible_from<Value, V&&>
+bool AVLTree<Key, Value>::insert(K&& key, V&& value) {
+    require_comparator();
+    // Bind once: exact Key arguments are borrowed, convertible keys are normalized
+    // without moving from the argument before duplicate detection.
+    const Key& lookup_key = key;
+    if (!insert_impl(root_, lookup_key, std::forward<K>(key), std::forward<V>(value))) {
         return false;
     }
     ++size_;
     return true;
 }
 
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::insert(T&& value) {
-    if (!insert_impl(root_, std::move(value))) {
+template <typename Key, typename Value>
+template <typename K, typename V>
+bool AVLTree<Key, Value>::insert_impl(
+    node_link& link, const Key& lookup_key, K&& key, V&& value) {
+    if (!link) {
+        // Finish allocation and both constructions before publishing the new link.
+        link = std::make_unique<node_type>(std::forward<K>(key), std::forward<V>(value));
+        return true;
+    }
+    if (comp_(lookup_key, link->key)) {
+        if (!insert_impl(link->left, lookup_key, std::forward<K>(key), std::forward<V>(value))) {
+            return false;
+        }
+    } else if (comp_(link->key, lookup_key)) {
+        if (!insert_impl(link->right, lookup_key, std::forward<K>(key), std::forward<V>(value))) {
+            return false;
+        }
+    } else {
         return false;
     }
-    ++size_;
+    // No comparisons or allocations may occur after the recursive call commits.
+    rebalance(link);
     return true;
 }
 
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::erase(const T& key) {
+template <typename Key, typename Value>
+bool AVLTree<Key, Value>::erase(const Key& key) {
+    require_comparator();
     if (!erase_impl(root_, key)) {
         return false;
     }
@@ -105,84 +172,148 @@ bool AVLTree<T, Compare>::erase(const T& key) {
     return true;
 }
 
-template <typename T, typename Compare>
-typename AVLTree<T, Compare>::find_result // show, that 'find_result' is a typename and from AVLTree
-AVLTree<T, Compare>::find(const T& key) const {
-    const node_link& link = find_impl(root_, key);
+template <typename Key, typename Value>
+bool AVLTree<Key, Value>::erase_impl(node_link& link, const Key& key) {
     if (!link) {
-        return std::nullopt;
+        return false;
     }
-    return std::cref(link->value);
+    if (comp_(key, link->key)) {
+        if (!erase_impl(link->left, key)) {
+            return false;
+        }
+    } else if (comp_(link->key, key)) {
+        if (!erase_impl(link->right, key)) {
+            return false;
+        }
+    } else {
+        auto removed = std::move(link);
+        if (!removed->left) {
+            link = std::move(removed->right);
+            return true;
+        }
+        if (!removed->right) {
+            link = std::move(removed->left);
+            return true;
+        }
+        // Transplant the successor node: Key/Value need neither assignment nor moves,
+        // and references to every surviving node retain their addresses.
+        auto successor = detach_min(removed->right);
+        successor->left = std::move(removed->left);
+        successor->right = std::move(removed->right);
+        link = std::move(successor);
+    }
+    rebalance(link);
+    return true;
 }
 
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::contains(const T& key) const {
-    return find(key).has_value();
+template <typename Key, typename Value>
+const typename AVLTree<Key, Value>::node_link&
+AVLTree<Key, Value>::find_link(const Key& key) const {
+    const node_link* current = &root_;
+    while (*current) {
+        const node_type& node = **current;
+        if (comp_(key, node.key)) {
+            current = &node.left;
+        } else if (comp_(node.key, key)) {
+            current = &node.right;
+        } else {
+            break;
+        }
+    }
+    return *current;
 }
 
-template <typename T, typename Compare>
-std::size_t AVLTree<T, Compare>::size() const noexcept {
-    return size_;
+template <typename Key, typename Value>
+typename AVLTree<Key, Value>::find_result AVLTree<Key, Value>::find(const Key& key) const {
+    require_comparator();
+    const auto& link = find_link(key);
+    return link ? find_result{std::cref(link->value)} : std::nullopt;
 }
 
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::empty() const noexcept {
-    return size_ == 0;
+template <typename Key, typename Value>
+typename AVLTree<Key, Value>::find_key_result
+AVLTree<Key, Value>::find_key(const Key& key) const {
+    require_comparator();
+    const auto& link = find_link(key);
+    return link ? find_key_result{std::cref(link->key)} : std::nullopt;
 }
 
-template <typename T, typename Compare>
-void AVLTree<T, Compare>::clear() noexcept {
+template <typename Key, typename Value>
+bool AVLTree<Key, Value>::contains(const Key& key) const {
+    require_comparator();
+    return static_cast<bool>(find_link(key));
+}
+
+template <typename Key, typename Value>
+template <typename Self, typename Action>
+    requires std::same_as<std::remove_cv_t<Self>, AVLTree<Key, Value>>
+          && std::invocable<Action&,
+               std::conditional_t<std::is_const_v<Self>, const Value&, Value&>>
+bool AVLTree<Key, Value>::with_value(this Self& self, const Key& key, Action&& action) {
+    // Deduce constness from the object instead of probing both overloads: checking a
+    // mutable generic lambda against const Value can itself instantiate an invalid body.
+    self.require_comparator();
+    const auto& link = self.find_link(key);
+    if (!link) {
+        return false;
+    }
+    using value_reference = std::conditional_t<std::is_const_v<Self>, const Value&, Value&>;
+    std::invoke(action, static_cast<value_reference>(link->value));
+    return true;
+}
+
+template <typename Key, typename Value>
+std::size_t AVLTree<Key, Value>::size() const noexcept { return size_; }
+
+template <typename Key, typename Value>
+bool AVLTree<Key, Value>::empty() const noexcept { return size_ == 0; }
+
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::clear() noexcept {
     root_.reset();
     size_ = 0;
 }
 
-template <typename T, typename Compare>
-std::size_t AVLTree<T, Compare>::height(const node_link& link) noexcept {
+template <typename Key, typename Value>
+std::size_t AVLTree<Key, Value>::height(const node_link& link) noexcept {
     return link ? link->height : 0;
 }
 
-template <typename T, typename Compare>
-int AVLTree<T, Compare>::balance_factor(const Node<T>& node) noexcept {
-    // if it's > 1 -> overlifted on the left side
-    // < -1 -> overlifted on the right side
+template <typename Key, typename Value>
+int AVLTree<Key, Value>::balance_factor(const node_type& node) noexcept {
     return static_cast<int>(height(node.left)) - static_cast<int>(height(node.right));
 }
 
-template <typename T, typename Compare>
-void AVLTree<T, Compare>::update_height(Node<T>& node) noexcept {
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::update_height(node_type& node) noexcept {
     node.height = 1 + std::max(height(node.left), height(node.right));
 }
 
-template <typename T, typename Compare>
-void AVLTree<T, Compare>::rotate_left(node_link& link) noexcept {
-    auto new_root = std::move(link->right);  // unplug right child (Y)
-    link->right = std::move(new_root->left);  // link the left subtree of (Y)
-    update_height(*link);  
-
-    new_root->left = std::move(link);
-    update_height(*new_root);
-    link = std::move(new_root);
-}
-
-template <typename T, typename Compare>
-void AVLTree<T, Compare>::rotate_right(node_link& link) noexcept {
-    auto new_root = std::move(link->left);
-    link->left = std::move(new_root->right);
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::rotate_left(node_link& link) noexcept {
+    auto root = std::move(link->right);
+    link->right = std::move(root->left);
     update_height(*link);
-
-    new_root->right = std::move(link);
-    update_height(*new_root);
-    link = std::move(new_root);
+    root->left = std::move(link);
+    update_height(*root);
+    link = std::move(root);
 }
 
-template <typename T, typename Compare>
-void AVLTree<T, Compare>::rebalance(node_link& link) noexcept {
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::rotate_right(node_link& link) noexcept {
+    auto root = std::move(link->left);
+    link->left = std::move(root->right);
+    update_height(*link);
+    root->right = std::move(link);
+    update_height(*root);
+    link = std::move(root);
+}
+
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::rebalance(node_link& link) noexcept {
     update_height(*link);
     const int balance = balance_factor(*link);
-
-    // left is overlifted
     if (balance > 1) {
-        // right is overlifted
         if (balance_factor(*link->left) < 0) {
             rotate_left(link->left);
         }
@@ -195,200 +326,72 @@ void AVLTree<T, Compare>::rebalance(node_link& link) noexcept {
     }
 }
 
-template <typename T, typename Compare>
-typename AVLTree<T, Compare>::node_link
-AVLTree<T, Compare>::detach_min(node_link& link) noexcept {
-    // there is no smaller values
-    if (!link->left) {  
-        auto min_node = std::move(link);  // min_node now owe the link's nodes (subtree)
-        link = std::move(min_node->right);
-        return min_node;
+template <typename Key, typename Value>
+typename AVLTree<Key, Value>::node_link AVLTree<Key, Value>::detach_min(node_link& link) noexcept {
+    if (!link->left) {
+        auto node = std::move(link);
+        link = std::move(node->right);
+        return node;
     }
-
-    auto min_node = detach_min(link->left);
+    auto node = detach_min(link->left);
     rebalance(link);
-    return min_node;
+    return node;
 }
 
-template <typename T, typename Compare>
-const typename AVLTree<T, Compare>::node_link&
-AVLTree<T, Compare>::find_impl(const node_link& link, const T& key) const {
-    if (!link) {
-        return link;
-    }
-
-    const Node<T>& node = *link;
-
-    if (comp_(key, node.value)) {
-        return find_impl(node.left, key);
-    }
-    if (comp_(node.value, key)) {
-        return find_impl(node.right, key);
-    }
-
-    return link;
-}
-
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::insert_impl(node_link& link, const T& value) {
-    // if there is no root
-    if (!link) {
-        link = std::make_unique<Node<T>>(value);
-        return true;
-    }
-
-    const T& node_value = link->value;  // to make code readeable
-    if (comp_(value, node_value)) {
-        if (!insert_impl(link->left, value)) {
-            return false;
-        }
-    } else if (comp_(node_value, value)) {
-        if (!insert_impl(link->right, value)) {
-            return false;
-        }
-    } else {
-        return false;
-    }
-
-    rebalance(link);
-    return true;
-}
-
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::insert_impl(node_link& link, T&& value) {
-    // move the value only after finding an empty link
-    if (!link) {
-        link = std::make_unique<Node<T>>(std::move(value));
-        return true;
-    }
-
-    const T& node_value = link->value;  // to make code readeable
-    if (comp_(value, node_value)) {
-        if (!insert_impl(link->left, std::move(value))) {
-            return false;
-        }
-    } else if (comp_(node_value, value)) {
-        if (!insert_impl(link->right, std::move(value))) {
-            return false;
-        }
-    } else {
-        return false;
-    }
-
-    rebalance(link);
-    return true;
-}
-
-template <typename T, typename Compare>
-bool AVLTree<T, Compare>::erase_impl(node_link& link, const T& key) {
-    if (!link) {
-        return false;
-    }
-
-    const T& node_value = link->value;  // to make code readeable
-    if (comp_(key, node_value)) {
-        if (!erase_impl(link->left, key)) {
-            return false;
-        }
-    } else if (comp_(node_value, key)) {
-        if (!erase_impl(link->right, key)) {
-            return false;
-        }
-    } else {
-        auto removed = std::move(link);
-
-        // if only one child
-        if (!removed->left) {
-            link = std::move(removed->right);
-            return true;
-        }
-        if (!removed->right) {
-            link = std::move(removed->left);
-            return true;
-        }
-
-        // if 2 children
-        auto successor = detach_min(removed->right);
-        successor->left = std::move(removed->left);
-        successor->right = std::move(removed->right);
-        link = std::move(successor);
-    }
-
-    rebalance(link);
-    return true;
-}
-
-template <typename T, typename Compare>
-template <typename Visitor>
-    requires std::invocable<Visitor&, const T&>
-void AVLTree<T, Compare>::for_each(TraversalOrder order, Visitor&& visitor) const {
-    // validate before visiting any values, including when the tree is empty
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::validate_order(TraversalOrder order) {
     switch (order) {
-    case TraversalOrder::KLP:
-    case TraversalOrder::KPL:
-    case TraversalOrder::LPK:
-    case TraversalOrder::LKP:
-    case TraversalOrder::PLK:
-    case TraversalOrder::PKL:
-        break;
-    default:
-        throw std::invalid_argument("invalid traversal order");
-    }
-
-    if (root_) {
-        traverse_impl(*root_, order, visitor);
-    }
-}
-
-template <typename T, typename Compare>
-template <typename Visitor>
-void AVLTree<T, Compare>::traverse_impl(const Node<T>& node,
-                                      TraversalOrder order,
-                                      Visitor& visitor) {
-
-    const bool left_first = order == TraversalOrder::KLP
-                         || order == TraversalOrder::LKP
-                         || order == TraversalOrder::LPK;
-    
-    const node_link& first = left_first ? node.left : node.right;
-    const node_link& second = left_first ? node.right : node.left;
-
-    // the position of k selects when to visit the value between the two subtrees
-    if (order == TraversalOrder::KLP || order == TraversalOrder::KPL) {
-        std::invoke(visitor, node.value); // invoke because supports ptrs to methods
-    }
-    if (first) {
-        traverse_impl(*first, order, visitor);
-    }
-    if (order == TraversalOrder::LKP || order == TraversalOrder::PKL) {
-        std::invoke(visitor, node.value);
-    }
-    if (second) {
-        traverse_impl(*second, order, visitor);
-    }
-    if (order == TraversalOrder::LPK || order == TraversalOrder::PLK) {
-        std::invoke(visitor, node.value);
-    }
-}
-
-template <typename T, typename Compare>
-template <typename Visitor>
-    requires std::invocable<Visitor&, const T&>
-void AVLTree<T, Compare>::for_each_bfs(Visitor&& visitor) const {
-    if (!root_) {
+    case TraversalOrder::KLP: case TraversalOrder::KPL:
+    case TraversalOrder::LPK: case TraversalOrder::LKP:
+    case TraversalOrder::PLK: case TraversalOrder::PKL:
         return;
     }
+    throw std::invalid_argument("invalid traversal order");
+}
 
-    // queue entries refer to nodes that remain owned by the tree
-    Queue<std::reference_wrapper<const Node<T>>> pending;
-    pending.push(std::cref(*root_));
+template <typename Key, typename Value>
+template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
+void AVLTree<Key, Value>::for_each(TraversalOrder order, Visitor&& visitor) const {
+    validate_order(order);
+    traverse_impl(root_, order, visitor);
+}
 
+template <typename Key, typename Value>
+template <typename Visitor>
+void AVLTree<Key, Value>::traverse_impl(
+    const node_link& link, TraversalOrder order, Visitor& visitor) {
+    if (!link) {
+        return;
+    }
+    const node_type& node = *link;
+    const bool left_first = order == TraversalOrder::KLP || order == TraversalOrder::LKP
+                         || order == TraversalOrder::LPK;
+    const auto& first = left_first ? node.left : node.right;
+    const auto& second = left_first ? node.right : node.left;
+    if (order == TraversalOrder::KLP || order == TraversalOrder::KPL) {
+        std::invoke(visitor, node.key, node.value);
+    }
+    traverse_impl(first, order, visitor);
+    if (order == TraversalOrder::LKP || order == TraversalOrder::PKL) {
+        std::invoke(visitor, node.key, node.value);
+    }
+    traverse_impl(second, order, visitor);
+    if (order == TraversalOrder::LPK || order == TraversalOrder::PLK) {
+        std::invoke(visitor, node.key, node.value);
+    }
+}
+
+template <typename Key, typename Value>
+template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
+void AVLTree<Key, Value>::for_each_bfs(Visitor&& visitor) const {
+    Queue<std::reference_wrapper<const node_type>> pending;
+    if (root_) {
+        pending.push(std::cref(*root_));
+    }
     while (!pending.empty()) {
-        const Node<T>& node = pending.front().get();
-        // popping destroys the queue entry while the tree node stays alive
+        const node_type& node = pending.front().get();
         pending.pop();
-        std::invoke(visitor, node.value);
-
+        std::invoke(visitor, node.key, node.value);
         if (node.left) {
             pending.push(std::cref(*node.left));
         }
@@ -398,176 +401,262 @@ void AVLTree<T, Compare>::for_each_bfs(Visitor&& visitor) const {
     }
 }
 
-template <typename T, typename Compare>
-template <typename Mapper>
-    requires std::invocable<Mapper&, const T&>
-          && std::same_as<std::invoke_result_t<Mapper&, const T&>, T>
-AVLTree<T, Compare> AVLTree<T, Compare>::map(Mapper&& mapper) const {
-    AVLTree<T, Compare> result(comp_);
-    for_each(TraversalOrder::LKP, [&](const T& value) {
-        // insertion restores order and merges equivalent mapped values
-        result.insert(std::invoke(mapper, value));
-    });
+template <typename Key, typename Value>
+template <typename Predicate> requires std::predicate<Predicate&, const Key&, const Value&>
+bool AVLTree<Key, Value>::all_of(Predicate&& predicate) const {
+    return all_of_impl(root_, predicate);
+}
 
+template <typename Key, typename Value>
+template <typename Predicate>
+bool AVLTree<Key, Value>::all_of_impl(const node_link& link, Predicate& predicate) {
+    if (!link) {
+        return true;
+    }
+    const node_type& node = *link;
+    return all_of_impl(node.left, predicate)
+        && std::invoke(predicate, node.key, node.value)
+        && all_of_impl(node.right, predicate);
+}
+
+template <typename Key, typename Value>
+template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
+void AVLTree<Key, Value>::for_each_range(
+    const Key& lower, const Key& upper, Visitor&& visitor) const {
+    require_comparator();
+    if (comp_(upper, lower)) {
+        throw std::invalid_argument("reversed key range");
+    }
+    range_impl(root_, lower, upper, visitor);
+}
+
+template <typename Key, typename Value>
+template <typename Visitor>
+void AVLTree<Key, Value>::range_impl(
+    const node_link& link, const Key& lower, const Key& upper, Visitor& visitor) const {
+    if (!link) {
+        return;
+    }
+    const node_type& node = *link;
+    if (comp_(node.key, lower)) {
+        range_impl(node.right, lower, upper, visitor);
+    } else if (comp_(upper, node.key)) {
+        range_impl(node.left, lower, upper, visitor);
+    } else {
+        range_impl(node.left, lower, upper, visitor);
+        std::invoke(visitor, node.key, node.value);
+        range_impl(node.right, lower, upper, visitor);
+    }
+}
+
+template <typename Key, typename Value>
+template <typename Mapper>
+    requires std::is_copy_constructible_v<Key>
+          && (std::is_move_constructible_v<Value> || std::is_copy_constructible_v<Value>)
+          && std::invocable<Mapper&, const Key&, const Value&>
+          && std::same_as<std::invoke_result_t<Mapper&, const Key&, const Value&>, Value>
+AVLTree<Key, Value> AVLTree<Key, Value>::map(Mapper&& mapper) const {
+    auto result = empty_like();
+    result.root_ = map_impl(root_, mapper);
+    result.size_ = size_;
     return result;
 }
 
-template <typename T, typename Compare>
+template <typename Key, typename Value>
+template <typename Mapper>
+typename AVLTree<Key, Value>::node_link
+AVLTree<Key, Value>::map_impl(const node_link& link, Mapper& mapper) {
+    if (!link) {
+        return nullptr;
+    }
+    const node_type& node = *link;
+    // Build the left result first to preserve the promised inorder callback order.
+    auto left = map_impl(node.left, mapper);
+    Value mapped = std::invoke(mapper, node.key, node.value);
+    auto result = std::make_unique<node_type>(node.key, std::move_if_noexcept(mapped));
+    result->left = std::move(left);
+    result->right = map_impl(node.right, mapper);
+    result->height = node.height;
+    return result;
+}
+
+template <typename Key, typename Value>
 template <typename Predicate>
-    requires std::predicate<Predicate&, const T&>
-AVLTree<T, Compare> AVLTree<T, Compare>::where(Predicate&& predicate) const {
-    AVLTree<T, Compare> result(comp_);
-    for_each(TraversalOrder::LKP, [&](const T& value) {
-        if (std::invoke(predicate, value)) {
-            result.insert(value);
+    requires std::is_copy_constructible_v<Key> && std::is_copy_constructible_v<Value>
+          && std::predicate<Predicate&, const Key&, const Value&>
+AVLTree<Key, Value> AVLTree<Key, Value>::where(Predicate&& predicate) const {
+    auto result = empty_like();
+    for_each(TraversalOrder::LKP, [&](const Key& key, const Value& value) {
+        if (std::invoke(predicate, key, value)) {
+            result.insert(key, value);
         }
     });
-
     return result;
 }
 
-template <typename T, typename Compare>
+template <typename Key, typename Value>
 template <typename Accumulator, typename Reducer>
-Accumulator AVLTree<T, Compare>::reduce(Accumulator initial, Reducer&& reducer,
-                                       TraversalOrder order) const {
-    for_each(order, [&](const T& value) {
-        // pass ownership of the current accumulator to support move-only values
-        initial = std::invoke(reducer, std::move(initial), value);
+    requires std::invocable<Reducer&, Accumulator&&, const Key&, const Value&>
+          && std::assignable_from<Accumulator&,
+               std::invoke_result_t<Reducer&, Accumulator&&, const Key&, const Value&>>
+Accumulator AVLTree<Key, Value>::reduce(
+    Accumulator initial, Reducer&& reducer, TraversalOrder order) const {
+    for_each(order, [&](const Key& key, const Value& value) {
+        initial = std::invoke(reducer, std::move(initial), key, value);
     });
-    return initial;
+    return std::move_if_noexcept(initial);
 }
 
-template <typename T, typename Compare>
-std::string AVLTree<T, Compare>::serialize() const {
+template <typename Key, typename Value>
+AVLTree<Key, Value> AVLTree<Key, Value>::get_subtree(const Key& key) const requires copyable {
+    require_comparator();
+    const auto& link = find_link(key);
+    if (!link) {
+        throw std::out_of_range("subtree root was not found");
+    }
+    auto result = empty_like();
+    result.root_ = clone(link);
+    result.size_ = count_nodes(link);
+    return result;
+}
+
+template <typename Key, typename Value>
+std::string AVLTree<Key, Value>::serialize() const requires writable {
+    return serialize_with_header("AVL1");
+}
+
+template <typename Key, typename Value>
+std::string AVLTree<Key, Value>::serialize_with_header(std::string_view header) const
+    requires writable {
     std::ostringstream output;
-    // make numbers independent of the process locale, using a decimal point
     output.imbue(std::locale::classic());
+    output << header << ' ';
     serialize_impl(root_, output);
-    // include failures while writing separators and null markers
     if (!output) {
         throw std::invalid_argument("failed to write tree");
     }
     std::string data = output.str();
-    // every recursive write ends in a space, including the final null marker
     data.pop_back();
     return data;
 }
 
-template <typename T, typename Compare>
-void AVLTree<T, Compare>::serialize_impl(const node_link& link, std::ostream& output) {
+template <typename Key, typename Value>
+void AVLTree<Key, Value>::serialize_impl(const node_link& link, std::ostream& output)
+    requires writable {
     if (!link) {
         output << "# ";
         return;
     }
-
-    // preorder records the value before both child slots
-    // null markers are essential because values alone do not describe the shape
-    serialization::write_value(output, link->value);
+    output << "N ";
+    serialization::write_value(output, link->key);
     output << ' ';
+    if constexpr (!empty_value) {
+        serialization::write_value(output, link->value);
+        output << ' ';
+    }
     serialize_impl(link->left, output);
     serialize_impl(link->right, output);
 }
 
-template <typename T, typename Compare>
-AVLTree<T, Compare> AVLTree<T, Compare>::deserialize(const std::string& data, Compare comp) {
-    AVLTree<T, Compare> result(std::move(comp));
-    std::istringstream input(data);
-    input.imbue(std::locale::classic());
+template <typename Key, typename Value>
+typename AVLTree<Key, Value>::deserialize_result
+AVLTree<Key, Value>::deserialize(std::string_view data, comparator_type comp) requires readable {
+    return deserialize_with_header(data, std::move(comp), "AVL1");
+}
 
-    // construct a separate tree and publish it only after all checks succeed
-    result.root_ = result.deserialize_impl(input, std::nullopt, std::nullopt, 0);
-    serialization::check_input_end(input);
+template <typename Key, typename Value>
+typename AVLTree<Key, Value>::deserialize_result AVLTree<Key, Value>::deserialize(std::string_view data)
+    requires (readable && avl_detail::DefaultOrdered<Key>) {
+    return deserialize(data, comparator_type{std::less<Key>{}});
+}
+
+template <typename Key, typename Value>
+typename AVLTree<Key, Value>::deserialize_result AVLTree<Key, Value>::deserialize_with_header(
+    std::string_view data, comparator_type comp, std::string_view header) requires readable {
+    AVLTree result(std::move(comp));
+    std::istringstream input{std::string(data)};
+    input.imbue(std::locale::classic());
+    serialization::skip_space(input);
+    const auto start = serialization::position(input);
+    auto version = serialization::read_token(input);
+    if (!version) {
+        return std::unexpected(version.error());
+    }
+    if (*version != header) {
+        return std::unexpected(serialization::DeserializeError{
+            serialization::DeserializeErrorCode::unsupported_version, start});
+    }
+    auto root = result.deserialize_impl(input, std::nullopt, std::nullopt, 0);
+    if (!root) {
+        return std::unexpected(root.error());
+    }
+    if (auto end = serialization::check_input_end(input); !end) {
+        return std::unexpected(end.error());
+    }
+    // Publish ownership only after the complete input has passed every check.
+    result.root_ = std::move(*root);
     return result;
 }
 
-template <typename T, typename Compare>
-typename AVLTree<T, Compare>::node_link AVLTree<T, Compare>::deserialize_impl(
-    std::istream& input,
-    std::optional<std::reference_wrapper<const T>> lower,
-    std::optional<std::reference_wrapper<const T>> upper,
-    std::size_t depth) {
-    input >> std::ws;
-    const int next = input.peek();
-    if (next == std::char_traits<char>::eof()) {
-        throw std::invalid_argument("incomplete tree");
+template <typename Key, typename Value>
+std::expected<typename AVLTree<Key, Value>::node_link, serialization::DeserializeError>
+AVLTree<Key, Value>::deserialize_impl(
+    std::istream& input, key_bound lower, key_bound upper, std::size_t depth) requires readable {
+    using serialization::DeserializeError;
+    using serialization::DeserializeErrorCode;
+    serialization::skip_space(input);
+    const auto start = serialization::position(input);
+    auto marker = serialization::read_token(input);
+    if (!marker) {
+        return std::unexpected(marker.error());
     }
-    if (next == '#') {
-        input.get();
-        // a marker must stand alone, so reject inputs such as "#abc"
-        serialization::check_value_end(input);
-        return nullptr;
+    if (*marker == "#") {
+        return node_link{};
     }
-
-    // an avl of height h has at least 2^(h / 2) - 1 nodes
-    // twice the bit count of size_t is a safe upper bound on representable height
-    // reject deeper input before recursion since malformed input need not be balanced
-    constexpr std::size_t max_depth = 2 * std::numeric_limits<std::size_t>::digits;
+    if (*marker != "N") {
+        return std::unexpected(DeserializeError{DeserializeErrorCode::invalid_marker, start});
+    }
+    // Malformed input is not an AVL yet. Bound recursion before following its links.
+    constexpr auto max_depth = 2 * std::numeric_limits<std::size_t>::digits;
     if (depth >= max_depth) {
-        throw std::invalid_argument("tree is too deep for an AVL tree");
+        return std::unexpected(DeserializeError{DeserializeErrorCode::depth_limit, start});
+    }
+    serialization::skip_space(input);
+    const auto key_start = serialization::position(input);
+    auto key = serialization::read_value<Key>(input);
+    if (!key) {
+        return std::unexpected(key.error());
+    }
+    if ((lower && !comp_(lower->get(), *key)) || (upper && !comp_(*key, upper->get()))) {
+        return std::unexpected(DeserializeError{DeserializeErrorCode::invalid_order, key_start});
     }
 
-    T value = serialization::read_value<T>(input);
-    // bounds come from all ancestors, which also rules out equivalent keys
-    if ((lower && !comp_(lower->get(), value))
-        || (upper && !comp_(value, upper->get()))) {
-        throw std::invalid_argument("invalid BST order or duplicate key");
+    node_link node;
+    if constexpr (empty_value) {
+        node = std::make_unique<node_type>(std::move_if_noexcept(*key), avl_detail::Empty{});
+    } else {
+        auto value = serialization::read_value<Value>(input);
+        if (!value) {
+            return std::unexpected(value.error());
+        }
+        node = std::make_unique<node_type>(
+            std::move_if_noexcept(*key), std::move_if_noexcept(*value));
     }
-
-    auto node = std::make_unique<Node<T>>(std::move(value));
-    // node stays alive while descendants use its value as a non-owning bound
-    node->left = deserialize_impl(input, lower, std::cref(node->value), depth + 1);
-    node->right = deserialize_impl(input, std::cref(node->value), upper, depth + 1);
-
-    // children are complete, so their computed heights can validate this node
-    // do not rotate here since that would silently change an invalid input tree
+    // Bounds borrow stable keys from ancestor nodes, never from temporary parsed values.
+    auto left = deserialize_impl(input, lower, std::cref(node->key), depth + 1);
+    if (!left) {
+        return std::unexpected(left.error());
+    }
+    node->left = std::move(*left);
+    auto right = deserialize_impl(input, std::cref(node->key), upper, depth + 1);
+    if (!right) {
+        return std::unexpected(right.error());
+    }
+    node->right = std::move(*right);
     update_height(*node);
     if (balance_factor(*node) < -1 || balance_factor(*node) > 1) {
-        throw std::invalid_argument("invalid AVL balance");
+        return std::unexpected(DeserializeError{DeserializeErrorCode::invalid_balance, start});
     }
     ++size_;
     return node;
-}
-
-template <typename T, typename Compare>
-const Compare& AVLTree<T, Compare>::key_comp() const noexcept {
-    return comp_;
-}
-
-template <typename T, typename Compare>
-template <typename Predicate>
-    requires std::predicate<Predicate&, const T&>
-bool AVLTree<T, Compare>::all_of(Predicate&& predicate) const {
-    return all_of_impl(root_, predicate);
-}
-
-template <typename T, typename Compare>
-template <typename Predicate>
-bool AVLTree<T, Compare>::all_of_impl(const node_link& link, Predicate& predicate) {
-    if (!link) {
-        return true;
-    }
-
-    const Node<T>& node = *link;  // for chosing 'const T&' override in the predicate
-    // && skips both the remaining values and their recursive calls after failure
-    return all_of_impl(node.left, predicate)
-        && std::invoke(predicate, node.value)
-        && all_of_impl(node.right, predicate);
-}
-
-template <typename T, typename Compare>
-AVLTree<T, Compare> AVLTree<T, Compare>::get_subtree(const T& key) const {
-    // borrow the owning link only for the duration of this operation
-    const node_link& link = find_impl(root_, key);
-    if (!link) {
-        throw std::out_of_range("subtree root was not found");
-    }
-
-    AVLTree<T, Compare> result(comp_);
-    // clone preserves the shape and heights and gives the result its own nodes
-    result.root_ = clone(link);
-    // subtree sizes are not stored in nodes, so count the copied values in one traversal
-    result.for_each(TraversalOrder::LKP, [&](const T&) {
-        ++result.size_;
-    });
-    return result;
 }

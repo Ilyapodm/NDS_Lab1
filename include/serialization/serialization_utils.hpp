@@ -1,7 +1,11 @@
 #pragma once
 
+#include "deserialize_error.hpp"
+
 #include <cctype>
 #include <cmath>
+#include <concepts>
+#include <expected>
 #include <iomanip>
 #include <istream>
 #include <limits>
@@ -9,44 +13,70 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace serialization {
 
-// extraction of an integer may succeed for "12abc" by consuming only "12"
-// require a separator or end of input so that such prefixes are rejected
-inline void check_value_end(std::istream& input) {
-    if (input.eof()) {
-        return;
-    }
-    const int next = input.peek();
-    if (next != std::char_traits<char>::eof()
-        && !std::isspace(static_cast<unsigned char>(next))) {
-        throw std::invalid_argument("unexpected characters after value");
-    }
-}
-
-inline void check_input_end(std::istream& input) {
-    // eofbit can already be set by the last successful numeric extraction
-    if (!input.eof()) {
-        input >> std::ws;
-        if (input.peek() != std::char_traits<char>::eof()) {
-            throw std::invalid_argument("unexpected trailing data");
-        }
-    }
-}
+template <typename T>
+concept Writable = requires(std::ostream& output, const T& value) { output << value; };
 
 template <typename T>
+concept Readable = std::is_default_constructible_v<T>
+    && (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+    && requires(std::istream& input, T& value) { input >> value; };
+
+inline std::size_t position(std::istream& input) {
+    // Unlike tellg(), querying the buffer still works after formatted input sets failbit.
+    const auto offset = input.rdbuf()->pubseekoff(0, std::ios::cur, std::ios::in);
+    return offset == std::streampos(-1) ? 0 : static_cast<std::size_t>(offset);
+}
+
+inline void skip_space(std::istream& input) {
+    if (!input.eof()) {
+        input >> std::ws;
+    }
+}
+
+inline std::expected<void, DeserializeError> check_value_end(std::istream& input) {
+    if (!input.eof()) {
+        const int next = input.peek();
+        if (next != std::char_traits<char>::eof()
+            && !std::isspace(static_cast<unsigned char>(next))) {
+            return std::unexpected(DeserializeError{
+                DeserializeErrorCode::invalid_value, position(input)});
+        }
+    }
+    return {};
+}
+
+inline std::expected<void, DeserializeError> check_input_end(std::istream& input) {
+    skip_space(input);
+    if (!input.eof() && input.peek() != std::char_traits<char>::eof()) {
+        return std::unexpected(DeserializeError{
+            DeserializeErrorCode::trailing_data, position(input)});
+    }
+    return {};
+}
+
+inline std::expected<std::string, DeserializeError> read_token(std::istream& input) {
+    skip_space(input);
+    const auto start = position(input);
+    std::string token;
+    if (!(input >> token)) {
+        return std::unexpected(DeserializeError{DeserializeErrorCode::unexpected_end, start});
+    }
+    return token;
+}
+
+template <Writable T>
 void write_value(std::ostream& output, const T& value) {
     if constexpr (std::is_floating_point_v<T>) {
         if (!std::isfinite(value)) {
             throw std::invalid_argument("non-finite value");
         }
-        // enough significant digits to recover the original floating-point value
         output << std::setprecision(std::numeric_limits<T>::max_digits10);
     }
-
     if constexpr (std::is_same_v<T, std::string>) {
-        // quoted escapes quotes and backslashes and preserves embedded whitespace
         output << std::quoted(value);
     } else {
         output << value;
@@ -56,28 +86,33 @@ void write_value(std::ostream& output, const T& value) {
     }
 }
 
-template <typename T>
-T read_value(std::istream& input) {
-    T value{};
-    input >> std::ws;
-    if constexpr (std::is_same_v<T, std::string>) {
-        // quoted also accepts unquoted words, so explicitly require the opening quote
-        if (input.peek() != '"' || !(input >> std::quoted(value))) {
-            throw std::invalid_argument("expected a quoted string");
-        }
-    } else {
-        if (!(input >> value)) {
-            throw std::invalid_argument("invalid value");
-        }
+template <Readable T>
+std::expected<T, DeserializeError> read_value(std::istream& input) {
+    skip_space(input);
+    const auto start = position(input);
+    if (input.peek() == std::char_traits<char>::eof()) {
+        return std::unexpected(DeserializeError{DeserializeErrorCode::unexpected_end, start});
     }
 
+    T value{};
+    if constexpr (std::is_same_v<T, std::string>) {
+        if (input.peek() != '"' || !(input >> std::quoted(value))) {
+            return std::unexpected(DeserializeError{DeserializeErrorCode::invalid_value, start});
+        }
+    } else if (!(input >> value)) {
+        return std::unexpected(DeserializeError{DeserializeErrorCode::invalid_value, start});
+    }
     if constexpr (std::is_floating_point_v<T>) {
         if (!std::isfinite(value)) {
-            throw std::invalid_argument("non-finite value");
+            return std::unexpected(DeserializeError{DeserializeErrorCode::invalid_value, start});
         }
     }
-    check_value_end(input);
-    return value;
+    if (auto end = check_value_end(input); !end) {
+        return std::unexpected(end.error());
+    }
+
+    // Explicitly deleted moves must not prevent deserializing copy-only values.
+    return std::expected<T, DeserializeError>(std::in_place, std::move_if_noexcept(value));
 }
 
 }  // namespace serialization

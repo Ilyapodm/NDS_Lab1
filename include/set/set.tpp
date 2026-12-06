@@ -1,87 +1,84 @@
 #pragma once
 
-#include "set/set.hpp"
+#include <utility>
 
-template <typename T, typename Compare>
-Set<T, Compare>::Set(Compare comp) : tree_(std::move(comp)) {}
+template <typename T>
+Set<T>::Set(comparator_type comp) : tree_(std::move(comp)) {}
 
-template <typename T, typename Compare>
-Set<T, Compare>::Set(const Set& other, Compare comp)
+template <typename T>
+Set<T>::Set(const Set& other, comparator_type comp) requires (std::is_copy_constructible_v<T>)
     : tree_(other.tree_, std::move(comp)) {}
 
-template <typename T, typename Compare>
-Set<T, Compare>::Set(AVLTree<T, Compare>&& tree)
-    : tree_(std::move(tree)) {}
+template <typename T>
+Set<T>::Set(tree_type&& tree) noexcept : tree_(std::move(tree)) {}
 
-template <typename T, typename Compare>
-bool Set<T, Compare>::insert(const T& value) {
-    return tree_.insert(value);
+template <typename T>
+void Set<T>::set_comparator(comparator_type comp) {
+    tree_.set_comparator(std::move(comp));
 }
 
-template <typename T, typename Compare>
-bool Set<T, Compare>::insert(T&& value) {
-    return tree_.insert(std::move(value));
+template <typename T>
+const typename Set<T>::comparator_type& Set<T>::key_comp() const noexcept {
+    return tree_.key_comp();
 }
 
-template <typename T, typename Compare>
-bool Set<T, Compare>::erase(const T& key) {
-    return tree_.erase(key);
+template <typename T>
+template <typename U>
+    requires std::constructible_from<T, U&&> && std::convertible_to<U&, const T&>
+bool Set<T>::insert(U&& value) {
+    return tree_.insert(std::forward<U>(value), avl_detail::Empty{});
 }
 
-template <typename T, typename Compare>
-bool Set<T, Compare>::contains(const T& key) const {
-    return tree_.contains(key);
+template <typename T>
+bool Set<T>::erase(const T& key) { return tree_.erase(key); }
+
+template <typename T>
+bool Set<T>::contains(const T& key) const { return tree_.contains(key); }
+
+template <typename T>
+typename Set<T>::find_result Set<T>::find(const T& key) const { return tree_.find_key(key); }
+
+template <typename T>
+std::size_t Set<T>::size() const noexcept { return tree_.size(); }
+
+template <typename T>
+bool Set<T>::empty() const noexcept { return tree_.empty(); }
+
+template <typename T>
+void Set<T>::clear() noexcept { tree_.clear(); }
+
+template <typename T>
+template <typename Visitor> requires std::invocable<Visitor&, const T&>
+void Set<T>::for_each(Visitor&& visitor) const {
+    tree_.for_each(TraversalOrder::LKP, [&](const T& key, const avl_detail::Empty&) {
+        std::invoke(visitor, key);
+    });
 }
 
-template <typename T, typename Compare>
-typename Set<T, Compare>::find_result Set<T, Compare>::find(const T& key) const {
-    return tree_.find(key);
-}
-
-template <typename T, typename Compare>
-std::size_t Set<T, Compare>::size() const noexcept {
-    return tree_.size();
-}
-
-template <typename T, typename Compare>
-bool Set<T, Compare>::empty() const noexcept {
-    return tree_.empty();
-}
-
-template <typename T, typename Compare>
-void Set<T, Compare>::clear() noexcept {
-    tree_.clear();
-}
-
-template <typename T, typename Compare>
-template <typename Visitor>
-void Set<T, Compare>::for_each(Visitor&& visitor) const {
-    tree_.for_each(TraversalOrder::LKP, std::forward<Visitor>(visitor));
-}
-
-template <typename T, typename Compare>
-Set<T, Compare> Set<T, Compare>::union_with(const Set& other) const {
+template <typename T>
+Set<T> Set<T>::union_with(const Set& other) const requires std::is_copy_constructible_v<T> {
+    tree_.require_comparator();
+    other.tree_.require_comparator();
     if (size() >= other.size()) {
         Set result(*this);
-        other.for_each([&](const T& value) {
-            result.insert(value);
-        });
+        other.for_each([&](const T& value) { result.insert(value); });
         return result;
     }
-
-    Set result(other, tree_.key_comp());
+    Set result(other, key_comp());
     for_each([&](const T& value) {
-        // replace the right operand's representative with the left operand's value
+        // Copying the larger right tree must not change which representative wins.
         result.erase(value);
         result.insert(value);
     });
     return result;
 }
 
-template <typename T, typename Compare>
-Set<T, Compare> Set<T, Compare>::intersection_with(const Set& other) const {
-    Set result(tree_.key_comp());
-
+template <typename T>
+Set<T> Set<T>::intersection_with(const Set& other) const
+    requires std::is_copy_constructible_v<T> {
+    tree_.require_comparator();
+    other.tree_.require_comparator();
+    Set result(tree_.empty_like());
     if (size() <= other.size()) {
         for_each([&](const T& value) {
             if (other.contains(value)) {
@@ -90,9 +87,7 @@ Set<T, Compare> Set<T, Compare>::intersection_with(const Set& other) const {
         });
     } else {
         other.for_each([&](const T& value) {
-            // even when scanning the right operand, take the value from the left
-            const auto original = find(value);
-            if (original) {
+            if (auto original = find(value)) {
                 result.insert(original->get());
             }
         });
@@ -100,9 +95,11 @@ Set<T, Compare> Set<T, Compare>::intersection_with(const Set& other) const {
     return result;
 }
 
-template <typename T, typename Compare>
-Set<T, Compare> Set<T, Compare>::difference(const Set& other) const {
-    Set result(tree_.key_comp());
+template <typename T>
+Set<T> Set<T>::difference(const Set& other) const requires std::is_copy_constructible_v<T> {
+    tree_.require_comparator();
+    other.tree_.require_comparator();
+    Set result(tree_.empty_like());
     for_each([&](const T& value) {
         if (!other.contains(value)) {
             result.insert(value);
@@ -111,61 +108,82 @@ Set<T, Compare> Set<T, Compare>::difference(const Set& other) const {
     return result;
 }
 
-template <typename T, typename Compare>
-bool Set<T, Compare>::is_subset_of(const Set& other) const {
+template <typename T>
+bool Set<T>::is_subset_of(const Set& other) const {
+    tree_.require_comparator();
+    other.tree_.require_comparator();
     if (size() > other.size()) {
         return false;
     }
-    return tree_.all_of([&](const T& value) {
-        return other.contains(value);
+    return tree_.all_of([&](const T& key, const avl_detail::Empty&) {
+        return other.contains(key);
     });
 }
 
-template <typename T, typename Compare>
-bool Set<T, Compare>::operator==(const Set& other) const {
+template <typename T>
+bool Set<T>::operator==(const Set& other) const {
+    tree_.require_comparator();
+    other.tree_.require_comparator();
     return size() == other.size() && is_subset_of(other);
 }
 
-template <typename T, typename Compare>
-bool Set<T, Compare>::operator!=(const Set& other) const {
-    return !(*this == other);
-}
+template <typename T>
+bool Set<T>::operator!=(const Set& other) const { return !(*this == other); }
 
-template <typename T, typename Compare>
+template <typename T>
 template <typename Mapper>
-    requires std::invocable<Mapper&, const T&>
+    requires (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+          && std::invocable<Mapper&, const T&>
           && std::same_as<std::invoke_result_t<Mapper&, const T&>, T>
-Set<T, Compare> Set<T, Compare>::map(Mapper&& mapper) const {
-    // tree map visits source keys in order and keeps the first equivalent result
-    return Set(tree_.map(std::forward<Mapper>(mapper)));
+Set<T> Set<T>::map(Mapper&& mapper) const {
+    Set result(tree_.empty_like());
+    for_each([&](const T& value) {
+        T mapped = std::invoke(mapper, value);
+        // Reinsertion restores order; the first mapped representative wins collisions.
+        result.insert(std::move_if_noexcept(mapped));
+    });
+    return result;
 }
 
-template <typename T, typename Compare>
+template <typename T>
 template <typename Predicate>
-    requires std::predicate<Predicate&, const T&>
-Set<T, Compare> Set<T, Compare>::where(Predicate&& predicate) const {
-    return Set(tree_.where(std::forward<Predicate>(predicate)));
+    requires std::is_copy_constructible_v<T> && std::predicate<Predicate&, const T&>
+Set<T> Set<T>::where(Predicate&& predicate) const {
+    return Set(tree_.where([&](const T& key, const avl_detail::Empty&) {
+        return std::invoke(predicate, key);
+    }));
 }
 
-template <typename T, typename Compare>
+template <typename T>
 template <typename Accumulator, typename Reducer>
-Accumulator Set<T, Compare>::reduce(Accumulator initial, Reducer&& reducer) const {
-    // set reduction always uses the tree's default inorder traversal
-    return tree_.reduce(std::move(initial), std::forward<Reducer>(reducer));
+    requires std::invocable<Reducer&, Accumulator&&, const T&>
+          && std::assignable_from<Accumulator&,
+               std::invoke_result_t<Reducer&, Accumulator&&, const T&>>
+Accumulator Set<T>::reduce(Accumulator initial, Reducer&& reducer) const {
+    for_each([&](const T& value) {
+        initial = std::invoke(reducer, std::move(initial), value);
+    });
+    return std::move_if_noexcept(initial);
 }
 
-template <typename T, typename Compare>
-std::string Set<T, Compare>::serialize() const {
-    // the tree already writes values in preorder with # for every empty child
-    // delegating keeps quoting, numeric precision and format checks in one place
-    return tree_.serialize();
+template <typename T>
+std::string Set<T>::serialize() const requires serialization::Writable<T> {
+    // Reuse structural serialization without writing a dummy payload for Empty.
+    return tree_.serialize_with_header("SET1");
 }
 
-template <typename T, typename Compare>
-Set<T, Compare> Set<T, Compare>::deserialize(const std::string& data, Compare comp) {
-    // restore a separate tree and validate the format, key order and avl balance
-    // the comparator is supplied by the caller because its state is not in the string
-    // any error leaves existing sets intact and releases partially built nodes
-    // the private constructor takes ownership of the validated tree without cloning nodes
-    return Set(AVLTree<T, Compare>::deserialize(data, std::move(comp)));
+template <typename T>
+typename Set<T>::deserialize_result Set<T>::deserialize(std::string_view data, comparator_type comp)
+    requires serialization::Readable<T> {
+    auto tree = tree_type::deserialize_with_header(data, std::move(comp), "SET1");
+    if (!tree) {
+        return std::unexpected(tree.error());
+    }
+    return Set(std::move(*tree));
+}
+
+template <typename T>
+typename Set<T>::deserialize_result Set<T>::deserialize(std::string_view data)
+    requires (serialization::Readable<T> && avl_detail::DefaultOrdered<T>) {
+    return deserialize(data, comparator_type{std::less<T>{}});
 }

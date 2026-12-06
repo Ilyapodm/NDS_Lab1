@@ -4,16 +4,16 @@
 
 #include <ostream>
 
-template <typename T, typename Compare>
-std::ostream& operator<<(std::ostream& output, const AVLTree<T, Compare>& tree) {
-    // display values in comparator order while leaving serialization to serialize
+template <typename Key, typename Value>
+    requires serialization::Writable<Key> && serialization::Writable<Value>
+std::ostream& operator<<(std::ostream& output, const AVLTree<Key, Value>& tree) {
     output << '[';
     bool first = true;
-    tree.for_each(TraversalOrder::LKP, [&](const T& value) {
+    tree.for_each(TraversalOrder::LKP, [&](const Key& key, const Value& value) {
         if (!first) {
             output << ", ";
         }
-        output << value;
+        output << key << ": " << value;
         first = false;
     });
     return output << ']';

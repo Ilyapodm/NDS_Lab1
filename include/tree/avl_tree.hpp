@@ -2,120 +2,166 @@
 
 #include "node.hpp"
 #include "traversal_order.hpp"
+#include "serialization/serialization_utils.hpp"
 
 #include <concepts>
 #include <cstddef>
+#include <expected>
 #include <functional>
 #include <iosfwd>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
-namespace avl_test {
-class TreeChecks;
-}
+template <typename T>
+class Set;
 
-// id <-> comparator
-template <typename T, typename Compare = std::less<T>>
+template <typename Key, typename Value>
 class AVLTree {
+    // or we can't guarantee that 'clear' will work properly
+    static_assert(std::is_nothrow_destructible_v<Key> && std::is_nothrow_destructible_v<Value>,
+                  "AVLTree requires nonthrowing key and value destructors");
+
+    static constexpr bool copyable = std::is_copy_constructible_v<Key>
+                                  && std::is_copy_constructible_v<Value>;
+    static constexpr bool empty_value = std::is_same_v<Value, avl_detail::Empty>;
+    static constexpr bool writable = serialization::Writable<Key>
+                                 && (empty_value || serialization::Writable<Value>);
+    static constexpr bool readable = serialization::Readable<Key>
+                                 && (empty_value || serialization::Readable<Value>);
+
 public:
-    using find_result = std::optional<std::reference_wrapper<const T>>;
+    using key_type = Key;
+    using mapped_type = Value;
+    using comparator_type = std::function<bool(const Key&, const Key&)>;
+    using find_result = std::optional<std::reference_wrapper<const Value>>;
+    using find_key_result = std::optional<std::reference_wrapper<const Key>>;
+    using deserialize_result = std::expected<AVLTree, serialization::DeserializeError>;
 
-    AVLTree() = default;
-    explicit AVLTree(Compare comp);
-
-    AVLTree(const AVLTree& other);
-    // the supplied comparator must define the same order as the source comparator
-    AVLTree(const AVLTree& other, Compare comp);
-    AVLTree(AVLTree&& other) noexcept(std::is_nothrow_copy_constructible_v<Compare>);
-
-    // assignment requires a comparator with a nonthrowing swap
-    AVLTree& operator=(const AVLTree& other);
+    AVLTree() requires avl_detail::DefaultOrdered<Key>;  // need < for key for default std::less comparator
+    explicit AVLTree(comparator_type comp);
+    AVLTree(const AVLTree& other) requires copyable;
+    // The supplied comparator must define the source tree's order and equivalence.
+    AVLTree(const AVLTree& other, comparator_type comp) requires copyable;
+    AVLTree(AVLTree&& other) noexcept;
+    AVLTree& operator=(const AVLTree& other) requires copyable;
     AVLTree& operator=(AVLTree&& other) noexcept;
 
-    bool insert(const T& value);
-    bool insert(T&& value);
-    bool erase(const T& key);
+    // Recovery after a move only; replacing an installed comparator is forbidden.
+    void set_comparator(comparator_type comp);
+    const comparator_type& key_comp() const noexcept;
 
-    // The reference remains valid until its element is erased or destroyed
-    find_result find(const T& key) const;
-    bool contains(const T& key) const;
-    AVLTree<T, Compare> get_subtree(const T& key) const;
+    template <typename K, typename V>
+        requires std::constructible_from<Key, K&&>
+              && std::convertible_to<K&, const Key&>
+              && std::constructible_from<Value, V&&>
+    bool insert(K&& key, V&& value);
+    bool erase(const Key& key);
+
+    // Inserts and rotations preserve references; erasing invalidates only that entry.
+    find_result find(const Key& key) const;
+    find_key_result find_key(const Key& key) const;
+    bool contains(const Key& key) const;
+    AVLTree get_subtree(const Key& key) const requires copyable;
 
     std::size_t size() const noexcept;
     bool empty() const noexcept;
     void clear() noexcept;
-    const Compare& key_comp() const noexcept;
 
-    // stop the inorder traversal as soon as the predicate returns false
-    template <typename Predicate>
-        requires std::predicate<Predicate&, const T&>
+    template <typename Self, typename Action>
+        requires std::same_as<std::remove_cv_t<Self>, AVLTree>
+              && std::invocable<Action&,
+                   std::conditional_t<std::is_const_v<Self>, const Value&, Value&>>
+    bool with_value(this Self& self, const Key& key, Action&& action);
+
+    template <typename Predicate> requires std::predicate<Predicate&, const Key&, const Value&>
     bool all_of(Predicate&& predicate) const;
 
-    // the visitor must not modify the structure of this tree during traversal
-    template <typename Visitor>
-        requires std::invocable<Visitor&, const T&>  // can we call Visitor& with const T& argument or no
-    void for_each(TraversalOrder order, Visitor&& visitor) const;  // Visitor&& visitor - forwarding reference
-
-    // visit each level from left to right without modifying the tree structure
-    template <typename Visitor>
-        requires std::invocable<Visitor&, const T&>
+    // Visitors must not structurally modify this tree through another reference.
+    template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
+    void for_each(TraversalOrder order, Visitor&& visitor) const;
+    template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
     void for_each_bfs(Visitor&& visitor) const;
+    template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
+    void for_each_range(const Key& lower, const Key& upper, Visitor&& visitor) const;
 
     template <typename Mapper>
-        requires std::invocable<Mapper&, const T&>  // works with argument 'const T&'
-              && std::same_as<std::invoke_result_t<Mapper&, const T&>, T> // return result's type is T
-    AVLTree<T, Compare> map(Mapper&& mapper) const;
+        requires std::is_copy_constructible_v<Key>
+              && (std::is_move_constructible_v<Value> || std::is_copy_constructible_v<Value>)
+              && std::invocable<Mapper&, const Key&, const Value&>
+              && std::same_as<std::invoke_result_t<Mapper&, const Key&, const Value&>, Value>
+    AVLTree map(Mapper&& mapper) const;
 
     template <typename Predicate>
-        requires std::predicate<Predicate&, const T&>  // is predicate actually
-    AVLTree<T, Compare> where(Predicate&& predicate) const;
+        requires std::is_copy_constructible_v<Key> && std::is_copy_constructible_v<Value>
+              && std::predicate<Predicate&, const Key&, const Value&>
+    AVLTree where(Predicate&& predicate) const;
 
     template <typename Accumulator, typename Reducer>
+        requires std::invocable<Reducer&, Accumulator&&, const Key&, const Value&>
+              && std::assignable_from<Accumulator&,
+                   std::invoke_result_t<Reducer&, Accumulator&&, const Key&, const Value&>>
     Accumulator reduce(Accumulator initial, Reducer&& reducer,
                        TraversalOrder order = TraversalOrder::LKP) const;
 
-    std::string serialize() const;
-    static AVLTree<T, Compare> deserialize(const std::string& data, Compare comp = Compare{});
+    std::string serialize() const requires writable;
+    static deserialize_result deserialize(std::string_view data, comparator_type comp)
+        requires readable;
+    static deserialize_result deserialize(std::string_view data)
+        requires (readable && avl_detail::DefaultOrdered<Key>);
 
 private:
-    friend class avl_test::TreeChecks;  // for tests
+    template <typename T> friend class Set;
 
-    using node_link = std::unique_ptr<Node<T>>;
+    using node_type = Node<Key, Value>;
+    using node_link = std::unique_ptr<node_type>;
+    using key_bound = std::optional<std::reference_wrapper<const Key>>;
+    struct unconfigured_tag {};
 
-    Compare comp_{};
+    comparator_type comp_;
     node_link root_;
     std::size_t size_ = 0;
 
+    explicit AVLTree(unconfigured_tag) noexcept;
+    void require_comparator() const;
+    AVLTree empty_like() const;
     void swap_state(AVLTree& other) noexcept;
-    static node_link clone(const node_link& link);
+    static node_link clone(const node_link& link) requires copyable;
+    static std::size_t count_nodes(const node_link& link) noexcept;
 
-    static void serialize_impl(const node_link& link, std::ostream& output);
-    node_link deserialize_impl(
-        std::istream& input,
-        std::optional<std::reference_wrapper<const T>> lower,
-        std::optional<std::reference_wrapper<const T>> upper,
-        std::size_t depth);
+    static std::size_t height(const node_link& link) noexcept;
+    static int balance_factor(const node_type& node) noexcept;
+    static void update_height(node_type& node) noexcept;
+    static void rotate_left(node_link& link) noexcept;
+    static void rotate_right(node_link& link) noexcept;
+    static void rebalance(node_link& link) noexcept;
+    static node_link detach_min(node_link& link) noexcept;
 
-    static std::size_t height(const node_link& link) noexcept;  // check a possibly empty link without replacing it
-    static int balance_factor(const Node<T>& node) noexcept;  // read an existing node and its child heights
-    static void update_height(Node<T>& node) noexcept;  // update an existing node in place
-    static void rotate_left(node_link& link) noexcept;  // replace the caller's subtree root
-    static void rotate_right(node_link& link) noexcept;  // replace the caller's subtree root
-    static void rebalance(node_link& link) noexcept;  // update the subtree height and rotate if needed
-    static node_link detach_min(node_link& link) noexcept;  // remove the minimum node and return ownership
+    const node_link& find_link(const Key& key) const;
+    template <typename K, typename V>
+    bool insert_impl(node_link& link, const Key& lookup_key, K&& key, V&& value);
+    bool erase_impl(node_link& link, const Key& key);
 
-    const node_link& find_impl(const node_link& link, const T& key) const;
-    bool insert_impl(node_link& link, const T& value);
-    bool insert_impl(node_link& link, T&& value);
-    bool erase_impl(node_link& link, const T& key);
-
-    template <typename Visitor>  // any callable typename
-    static void traverse_impl(const Node<T>& node, TraversalOrder order, Visitor& visitor);
-
+    static void validate_order(TraversalOrder order);
+    template <typename Visitor>
+    static void traverse_impl(const node_link& link, TraversalOrder order, Visitor& visitor);
     template <typename Predicate>
     static bool all_of_impl(const node_link& link, Predicate& predicate);
+    template <typename Visitor>
+    void range_impl(const node_link& link, const Key& lower, const Key& upper,
+                    Visitor& visitor) const;
+    template <typename Mapper>
+    static node_link map_impl(const node_link& link, Mapper& mapper);
+
+    std::string serialize_with_header(std::string_view header) const requires writable;
+    static void serialize_impl(const node_link& link, std::ostream& output) requires writable;
+    static deserialize_result deserialize_with_header(
+        std::string_view data, comparator_type comp, std::string_view header) requires readable;
+    std::expected<node_link, serialization::DeserializeError> deserialize_impl(
+        std::istream& input, key_bound lower, key_bound upper, std::size_t depth)
+        requires readable;
 };
 
 #include "avl_tree.tpp"

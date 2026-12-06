@@ -36,18 +36,21 @@ inline std::ostream& operator<<(std::ostream& output, const Student& student) {
 inline std::istream& operator>>(std::istream& input, Student& student) {
     // parse into a temporary so a malformed record leaves the destination intact
     Student parsed;
-    try {
-        // each field reader consumes one complete value and checks its boundary
-        // the names require quotes, so spaces and tree markers remain part of the name
-        parsed.id = serialization::read_value<int>(input);
-        parsed.first_name = serialization::read_value<std::string>(input);
-        parsed.last_name = serialization::read_value<std::string>(input);
-        parsed.birth_year = serialization::read_value<int>(input);
-        parsed.average_score = serialization::read_value<double>(input);
-    } catch (const std::invalid_argument&) {
-        // formatted input reports malformed data through the stream state
-        // if failbit exceptions are enabled, setstate propagates ios_base::failure
-        input.setstate(std::ios::failbit);
+    // Format errors use expected internally; arbitrary user exceptions are not caught.
+    // Stop at the first failed field and publish only a complete valid record.
+    auto read_field = [&](auto& field) {
+        using field_type = std::remove_cvref_t<decltype(field)>;
+        auto value = serialization::read_value<field_type>(input);
+        if (!value) {
+            input.setstate(std::ios::failbit);
+            return false;
+        }
+        field = std::move(*value);
+        return true;
+    };
+    if (!read_field(parsed.id) || !read_field(parsed.first_name)
+        || !read_field(parsed.last_name) || !read_field(parsed.birth_year)
+        || !read_field(parsed.average_score)) {
         return input;
     }
 
