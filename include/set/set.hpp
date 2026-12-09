@@ -31,7 +31,7 @@ public:
     const comparator_type& key_comp() const noexcept;
 
     template <typename U>
-        requires std::constructible_from<T, U&&> && std::convertible_to<U&, const T&>
+        requires std::constructible_from<T, U&&>
     bool insert(U&& value);
     bool erase(const T& key);
     bool contains(const T& key) const;
@@ -75,8 +75,9 @@ public:
     bool operator!=(const Set& other) const;
 
 private:
-    Set(const Set& other, comparator_type comp) requires std::is_copy_constructible_v<T>;
+    Set(const Set& other, comparator_type comp) requires (std::is_copy_constructible_v<T>);
     explicit Set(tree_type&& tree) noexcept;
+    void require_comparator() const;
     tree_type tree_;
 };
 

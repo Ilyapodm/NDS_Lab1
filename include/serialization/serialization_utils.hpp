@@ -77,7 +77,16 @@ void write_value(std::ostream& output, const T& value) {
         output << std::setprecision(std::numeric_limits<T>::max_digits10);
     }
     if constexpr (std::is_same_v<T, std::string>) {
-        output << std::quoted(value);
+        // Write directly to the checked stream: std::quoted may use an internal
+        // stream with a different exception mask and silently lose an allocation error.
+        output.put('"');
+        for (char c : value) {
+            if (c == '"' || c == '\\') {
+                output.put('\\');
+            }
+            output.put(c);
+        }
+        output.put('"');
     } else {
         output << value;
     }

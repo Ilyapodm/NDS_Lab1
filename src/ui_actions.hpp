@@ -1,5 +1,6 @@
 #pragma once
 
+#include "console_ui.hpp"
 #include "ui_input.hpp"
 
 #include <algorithm>
@@ -10,6 +11,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -38,20 +41,34 @@ inline int checked_map(int value, int operand, int operation) {
 
 template <typename Container>
 void fill_manually(Container& container) {
-    std::istringstream input(read_line("Новые значения через пробел (пустая строка очищает): "));
+    const char* prompt;
+    if constexpr (std::is_same_v<Container, IntTree>) {
+        prompt = "Пары ключ значение через пробел, например 1 10 2 20 (пусто — очистить): ";
+    } else {
+        prompt = "Значения через пробел (пусто — очистить): ";
+    }
+    std::istringstream input(read_line(prompt));
     // preserve the old container if any value in the line is malformed
     Container replacement;
     input >> std::ws;
     while (input.peek() != std::char_traits<char>::eof()) {
-        int value;
-        if (!(input >> value)) {
+        int key;
+        if (!(input >> key)) {
             throw std::invalid_argument("ожидался список целых чисел");
         }
-        replacement.insert(value);
+        if constexpr (std::is_same_v<Container, IntTree>) {
+            int value;
+            if (!(input >> value)) {
+                throw std::invalid_argument("для каждого ключа нужно целое значение");
+            }
+            replacement.insert(key, value);
+        } else {
+            replacement.insert(key);
+        }
         input >> std::ws;
     }
     container = std::move(replacement);
-    std::cout << "Загружено уникальных значений: " << container.size() << '\n';
+    std::cout << "Загружено элементов: " << container.size() << '\n';
 }
 
 template <typename Container>
@@ -70,10 +87,30 @@ void fill_automatically(Container& container) {
 
     Container replacement;
     for (int value : values) {
-        replacement.insert(value);
+        if constexpr (std::is_same_v<Container, IntTree>) {
+            replacement.insert(value, value);
+        } else {
+            replacement.insert(value);
+        }
     }
     container = std::move(replacement);
     std::cout << "Создано элементов: " << container.size() << '\n';
+    if constexpr (std::is_same_v<Container, IntTree>) {
+        std::cout << "Ключи и значения равны: 0:0, 1:1, ...\n";
+    }
+}
+
+template <typename Container>
+bool restore(Container& container, std::string_view data) {
+    auto restored = Container::deserialize(data);
+    if (!restored) {
+        std::cout << "Ошибка формата, байт " << restored.error().position
+                  << ": " << restored.error().message() << '\n';
+        return false;
+    }
+    // Publish only a complete result; invalid input leaves the current data intact.
+    container = std::move(*restored);
+    return true;
 }
 
 template <typename Container>
@@ -95,13 +132,15 @@ void load_file(Container& container) {
         throw std::runtime_error("не удалось открыть файл");
     }
     std::ostringstream data;
+    data.exceptions(std::ios::badbit);
     data << input.rdbuf();
     if (input.bad()) {
         throw std::runtime_error("ошибка чтения файла");
     }
     // deserialize completes before assignment, preserving the old data on a parse error
-    container = Container::deserialize(data.str());
-    std::cout << "Загружено элементов: " << container.size() << '\n';
+    if (restore(container, data.str())) {
+        std::cout << "Загружено элементов: " << container.size() << '\n';
+    }
 }
 
 template <typename Container>
@@ -110,10 +149,18 @@ bool handle_common_action(int action, Container& container) {
     case 1:
         std::cout << container << '\n';
         break;
-    case 2:
-        std::cout << (container.insert(read_value<int>("Значение: "))
-            ? "Добавлено\n" : "Такой ключ уже есть\n");
+    case 2: {
+        bool inserted;
+        if constexpr (std::is_same_v<Container, IntTree>) {
+            const int key = read_value<int>("Ключ: ");
+            const int value = read_value<int>("Значение: ");
+            inserted = container.insert(key, value);
+        } else {
+            inserted = container.insert(read_value<int>("Значение: "));
+        }
+        std::cout << (inserted ? "Добавлено\n" : "Такой ключ уже есть\n");
         break;
+    }
     case 3: {
         const auto found = container.find(read_value<int>("Ключ: "));
         if (found) {
@@ -144,9 +191,14 @@ bool handle_common_action(int action, Container& container) {
     case 9: {
         const int operation = read_choice("1 Прибавить число  2 Умножить на число: ", 1, 2);
         const int operand = read_value<int>("Число: ");
-        container = container.map([&](const int& value) {
+        auto mapper = [&](const int& value) {
             return checked_map(value, operand, operation);
-        });
+        };
+        if constexpr (std::is_same_v<Container, IntTree>) {
+            container = container.map([&](const int&, const int& value) { return mapper(value); });
+        } else {
+            container = container.map(mapper);
+        }
         std::cout << "Результат map: " << container << '\n';
         break;
     }
@@ -156,7 +208,7 @@ bool handle_common_action(int action, Container& container) {
         if (condition != 3) {
             boundary = read_value<int>("Граница: ");
         }
-        container = container.where([&](const int& value) {
+        auto predicate = [&](const int& value) {
             if (condition == 1) {
                 return value > boundary;
             }
@@ -164,20 +216,35 @@ bool handle_common_action(int action, Container& container) {
                 return value < boundary;
             }
             return value % 2 == 0;
-        });
+        };
+        if constexpr (std::is_same_v<Container, IntTree>) {
+            container = container.where([&](const int&, const int& value) { return predicate(value); });
+        } else {
+            container = container.where(predicate);
+        }
         std::cout << "Результат where: " << container << '\n';
         break;
     }
-    case 11:
-        std::cout << "Сумма: " << container.reduce(0LL,
-            [](long long total, const int& value) { return total + value; }) << '\n';
+    case 11: {
+        long long sum;
+        if constexpr (std::is_same_v<Container, IntTree>) {
+            sum = container.reduce(0LL, [](long long total, const int&, const int& value) {
+                return total + value;
+            });
+        } else {
+            sum = container.reduce(0LL,
+                [](long long total, const int& value) { return total + value; });
+        }
+        std::cout << "Сумма: " << sum << '\n';
         break;
+    }
     case 12:
         std::cout << container.serialize() << '\n';
         break;
     case 13:
-        container = Container::deserialize(read_line("Сериализованная строка: "));
-        std::cout << "Восстановлено элементов: " << container.size() << '\n';
+        if (restore(container, read_line("Сериализованная строка: "))) {
+            std::cout << "Восстановлено элементов: " << container.size() << '\n';
+        }
         break;
     case 14:
         save_file(container);

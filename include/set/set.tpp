@@ -1,6 +1,8 @@
 #pragma once
 
+#include <stdexcept>
 #include <utility>
+#include "set.hpp"
 
 template <typename T>
 Set<T>::Set(comparator_type comp) : tree_(std::move(comp)) {}
@@ -23,8 +25,15 @@ const typename Set<T>::comparator_type& Set<T>::key_comp() const noexcept {
 }
 
 template <typename T>
+void Set<T>::require_comparator() const {
+    if (!key_comp()) {
+        throw std::logic_error("set has no comparator; call set_comparator after moving");
+    }
+}
+
+template <typename T>
 template <typename U>
-    requires std::constructible_from<T, U&&> && std::convertible_to<U&, const T&>
+    requires std::constructible_from<T, U&&>  // Can construct T from U; the tree normalizes non-T keys once.
 bool Set<T>::insert(U&& value) {
     return tree_.insert(std::forward<U>(value), avl_detail::Empty{});
 }
@@ -57,8 +66,8 @@ void Set<T>::for_each(Visitor&& visitor) const {
 
 template <typename T>
 Set<T> Set<T>::union_with(const Set& other) const requires std::is_copy_constructible_v<T> {
-    tree_.require_comparator();
-    other.tree_.require_comparator();
+    require_comparator();
+    other.require_comparator();
     if (size() >= other.size()) {
         Set result(*this);
         other.for_each([&](const T& value) { result.insert(value); });
@@ -76,9 +85,9 @@ Set<T> Set<T>::union_with(const Set& other) const requires std::is_copy_construc
 template <typename T>
 Set<T> Set<T>::intersection_with(const Set& other) const
     requires std::is_copy_constructible_v<T> {
-    tree_.require_comparator();
-    other.tree_.require_comparator();
-    Set result(tree_.empty_like());
+    require_comparator();
+    other.require_comparator();
+    Set result(key_comp());
     if (size() <= other.size()) {
         for_each([&](const T& value) {
             if (other.contains(value)) {
@@ -97,9 +106,9 @@ Set<T> Set<T>::intersection_with(const Set& other) const
 
 template <typename T>
 Set<T> Set<T>::difference(const Set& other) const requires std::is_copy_constructible_v<T> {
-    tree_.require_comparator();
-    other.tree_.require_comparator();
-    Set result(tree_.empty_like());
+    require_comparator();
+    other.require_comparator();
+    Set result(key_comp());
     for_each([&](const T& value) {
         if (!other.contains(value)) {
             result.insert(value);
@@ -110,8 +119,8 @@ Set<T> Set<T>::difference(const Set& other) const requires std::is_copy_construc
 
 template <typename T>
 bool Set<T>::is_subset_of(const Set& other) const {
-    tree_.require_comparator();
-    other.tree_.require_comparator();
+    require_comparator();
+    other.require_comparator();
     if (size() > other.size()) {
         return false;
     }
@@ -122,8 +131,8 @@ bool Set<T>::is_subset_of(const Set& other) const {
 
 template <typename T>
 bool Set<T>::operator==(const Set& other) const {
-    tree_.require_comparator();
-    other.tree_.require_comparator();
+    require_comparator();
+    other.require_comparator();
     return size() == other.size() && is_subset_of(other);
 }
 
@@ -136,7 +145,8 @@ template <typename Mapper>
           && std::invocable<Mapper&, const T&>
           && std::same_as<std::invoke_result_t<Mapper&, const T&>, T>
 Set<T> Set<T>::map(Mapper&& mapper) const {
-    Set result(tree_.empty_like());
+    require_comparator();
+    Set result(key_comp());
     for_each([&](const T& value) {
         T mapped = std::invoke(mapper, value);
         // Reinsertion restores order; the first mapped representative wins collisions.
@@ -168,14 +178,13 @@ Accumulator Set<T>::reduce(Accumulator initial, Reducer&& reducer) const {
 
 template <typename T>
 std::string Set<T>::serialize() const requires serialization::Writable<T> {
-    // Reuse structural serialization without writing a dummy payload for Empty.
-    return tree_.serialize_with_header("SET1");
+    return tree_.serialize();
 }
 
 template <typename T>
 typename Set<T>::deserialize_result Set<T>::deserialize(std::string_view data, comparator_type comp)
     requires serialization::Readable<T> {
-    auto tree = tree_type::deserialize_with_header(data, std::move(comp), "SET1");
+    auto tree = tree_type::deserialize(data, std::move(comp));
     if (!tree) {
         return std::unexpected(tree.error());
     }

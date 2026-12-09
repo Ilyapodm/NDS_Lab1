@@ -6,5 +6,5 @@ add_executable(lab_ui
     set_ui.cpp
 )
 
-# set transitively supplies the avl headers and the c++20 requirement
+# set transitively supplies the avl headers and the C++23 requirement
 target_link_libraries(lab_ui PRIVATE nds_lab1_set)

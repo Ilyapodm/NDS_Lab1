@@ -9,16 +9,23 @@
 namespace {
 
 void run_demo() {
-    AVLTree<int> tree;
-    for (int value : {30, 20, 10}) {
-        tree.insert(value);
+    IntTree tree;
+    for (int key : {30, 20, 10}) {
+        tree.insert(key, key * 10);
     }
-    std::cout << "\nВставка 30, 20, 10: " << tree << "\nПосле балансировки BFS: ";
-    tree.for_each_bfs([](const int& value) { std::cout << value << ' '; });
+    std::cout << "\nВставка пар 30:300, 20:200, 10:100: " << tree
+              << "\nПосле балансировки BFS: ";
+    tree.for_each_bfs([](const int& key, const int& value) {
+        std::cout << key << ':' << value << ' ';
+    });
     std::cout << "\nСериализация: " << tree.serialize() << '\n';
-    auto restored = AVLTree<int>::deserialize(tree.serialize());
-    restored.erase(20);
-    std::cout << "После восстановления и удаления 20: " << restored << '\n';
+    auto restored = IntTree::deserialize(tree.serialize());
+    if (restored) {
+        restored->erase(20);
+        std::cout << "После восстановления и удаления 20: " << *restored << '\n';
+    } else {
+        std::cout << "Ошибка восстановления: " << restored.error().message() << '\n';
+    }
 
     Set<int> left;
     Set<int> right;
@@ -43,11 +50,11 @@ void run_demo() {
 
 int run_console_ui() {
     // own data outside the menus so switching modes preserves the containers
-    AVLTree<int> tree;
+    IntTree tree;
     std::array<Set<int>, 3> sets;
     try {
         while (true) {
-            std::cout << "\nЛР №1 — AVLTree и Set, тип элементов int\n"
+            std::cout << "\nЛР №1 — дерево int → int и множество int\n"
                       << "1 Дерево  2 Множества  3 Автоматический пример  0 Выход\n";
             const int action = ui::read_choice("Режим: ", 0, 3);
             try {

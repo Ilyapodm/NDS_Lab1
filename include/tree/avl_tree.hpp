@@ -15,11 +15,10 @@
 #include <string_view>
 #include <type_traits>
 
-template <typename T>
-class Set;
-
 template <typename Key, typename Value>
 class AVLTree {
+    static_assert(std::is_object_v<Key> && std::is_object_v<Value>,
+                  "AVLTree stores object types, not reference, void or function types");
     // or we can't guarantee that 'clear' will work properly
     static_assert(std::is_nothrow_destructible_v<Key> && std::is_nothrow_destructible_v<Value>,
                   "AVLTree requires nonthrowing key and value destructors");
@@ -42,9 +41,9 @@ public:
 
     AVLTree() requires avl_detail::DefaultOrdered<Key>;  // need < for key for default std::less comparator
     explicit AVLTree(comparator_type comp);
-    AVLTree(const AVLTree& other) requires copyable;
+    AVLTree(const AVLTree& other) requires (copyable);
     // The supplied comparator must define the source tree's order and equivalence.
-    AVLTree(const AVLTree& other, comparator_type comp) requires copyable;
+    AVLTree(const AVLTree& other, comparator_type comp) requires (copyable);
     AVLTree(AVLTree&& other) noexcept;
     AVLTree& operator=(const AVLTree& other) requires copyable;
     AVLTree& operator=(AVLTree&& other) noexcept;
@@ -54,8 +53,7 @@ public:
     const comparator_type& key_comp() const noexcept;
 
     template <typename K, typename V>
-        requires std::constructible_from<Key, K&&>
-              && std::convertible_to<K&, const Key&>
+        requires std::constructible_from<Key, K&&>  // is_constructible_v + destructible
               && std::constructible_from<Value, V&&>
     bool insert(K&& key, V&& value);
     bool erase(const Key& key);
@@ -74,6 +72,7 @@ public:
         requires std::same_as<std::remove_cv_t<Self>, AVLTree>
               && std::invocable<Action&,
                    std::conditional_t<std::is_const_v<Self>, const Value&, Value&>>
+    // The action may modify Value, but must not end or replace its lifetime.
     bool with_value(this Self& self, const Key& key, Action&& action);
 
     template <typename Predicate> requires std::predicate<Predicate&, const Key&, const Value&>
@@ -82,8 +81,10 @@ public:
     // Visitors must not structurally modify this tree through another reference.
     template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
     void for_each(TraversalOrder order, Visitor&& visitor) const;
+
     template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
     void for_each_bfs(Visitor&& visitor) const;
+
     template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
     void for_each_range(const Key& lower, const Key& upper, Visitor&& visitor) const;
 
@@ -113,18 +114,14 @@ public:
         requires (readable && avl_detail::DefaultOrdered<Key>);
 
 private:
-    template <typename T> friend class Set;
-
     using node_type = Node<Key, Value>;
     using node_link = std::unique_ptr<node_type>;
     using key_bound = std::optional<std::reference_wrapper<const Key>>;
-    struct unconfigured_tag {};
 
     comparator_type comp_;
     node_link root_;
     std::size_t size_ = 0;
 
-    explicit AVLTree(unconfigured_tag) noexcept;
     void require_comparator() const;
     AVLTree empty_like() const;
     void swap_state(AVLTree& other) noexcept;
@@ -140,6 +137,7 @@ private:
     static node_link detach_min(node_link& link) noexcept;
 
     const node_link& find_link(const Key& key) const;
+    const node_link& find_link_impl(const node_link& link, const Key& key) const;
     template <typename K, typename V>
     bool insert_impl(node_link& link, const Key& lookup_key, K&& key, V&& value);
     bool erase_impl(node_link& link, const Key& key);

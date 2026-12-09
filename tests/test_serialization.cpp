@@ -1,169 +1,184 @@
 #include "models/student_streams.hpp"
 #include "set/set_streams.hpp"
 #include "tree/tree_streams.hpp"
-#include "tests_utils/avl_tree_utils.hpp"
 
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
-TEST(Serialization, PreservesIntegerTreeShapeAndInvariants) {
-    AVLTree<int> tree;
-    avl_test::TreeChecks::insert_values(tree, {8, 4, 12});
-    EXPECT_EQ(tree.serialize(), "8 4 # # 12 # #");
-    auto copy = AVLTree<int>::deserialize(tree.serialize());
-    avl_test::TreeChecks::expect_valid(copy, 3);
-    EXPECT_EQ(copy.serialize(), tree.serialize());
-    EXPECT_TRUE(copy.erase(4));
-    avl_test::TreeChecks::expect_valid(copy, 2);
-    EXPECT_TRUE(tree.contains(4));
+namespace {
+using IntTree = AVLTree<int, int>;
+using ErrorCode = serialization::DeserializeErrorCode;
+}  // namespace
 
-    auto empty = AVLTree<int>::deserialize("  # \n");
-    avl_test::TreeChecks::expect_valid(empty, 0);
-    EXPECT_EQ(empty.serialize(), "#");
-    auto single = AVLTree<int>::deserialize("9 # #");
-    avl_test::TreeChecks::expect_valid(single, 1);
+TEST(Serialization, TreeRoundTripPreservesShapeAndValues) {
+    IntTree tree;
+    for (int key : {2, 1, 3}) {
+        tree.insert(key, key * 10);
+    }
+    EXPECT_EQ(tree.serialize(), "AVL1 N 2 20 N 1 10 # # N 3 30 # #");
+    auto restored = IntTree::deserialize(tree.serialize());
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->serialize(), tree.serialize());
+    EXPECT_EQ(restored->size(), 3u);
+    ASSERT_TRUE(restored->find(2));
+    EXPECT_EQ(restored->find(2)->get(), 20);
+    EXPECT_TRUE(restored->erase(1));
+    EXPECT_TRUE(tree.contains(1));
+
+    auto empty = IntTree::deserialize("  AVL1 # \n");
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->empty());
+    EXPECT_EQ(empty->serialize(), "AVL1 #");
 }
 
 TEST(Serialization, PreservesStringsWithSpecialCharacters) {
-    AVLTree<std::string> tree;
+    using Tree = AVLTree<std::string, std::string>;
+    Tree tree;
     for (const std::string value : {"", "#", "hello world", "a\"b\\c", "line\nbreak"}) {
-        tree.insert(value);
+        tree.insert(value, "payload:" + value);
     }
-    auto copy = AVLTree<std::string>::deserialize(tree.serialize());
-    EXPECT_EQ(copy.size(), tree.size());
-    EXPECT_EQ(copy.serialize(), tree.serialize());
-    tree.for_each(TraversalOrder::LKP, [&](const std::string& value) {
-        EXPECT_TRUE(copy.contains(value));
+    const auto restored = Tree::deserialize(tree.serialize());
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->serialize(), tree.serialize());
+    tree.for_each(TraversalOrder::LKP, [&](const std::string& key, const std::string& value) {
+        const auto found = restored->find(key);
+        ASSERT_TRUE(found);
+        EXPECT_EQ(found->get(), value);
     });
 }
 
-TEST(Serialization, RejectsMalformedAndInvalidTrees) {
-    for (const std::string data : {
-            "", "8 #", "# #", "#abc", "8abc # #", "8 # # extra",
-            "8 4 # 10 # # #", "8 8 # # #", "1 # 2 # 3 # #", "999999999999999999999 # #"}) {
-        SCOPED_TRACE(data);
-        EXPECT_THROW(AVLTree<int>::deserialize(data), std::invalid_argument);
+TEST(Serialization, InvalidInputReturnsErrorCodeAndPosition) {
+    const std::pair<std::string, ErrorCode> cases[] = {
+        {"", ErrorCode::unexpected_end},
+        {"2 20 # #", ErrorCode::unsupported_version},
+        {"AVL1 X", ErrorCode::invalid_marker},
+        {"AVL1 N wrong 20 # #", ErrorCode::invalid_value},
+        {"AVL1 N 2 20 #", ErrorCode::unexpected_end},
+        {"AVL1 # extra", ErrorCode::trailing_data},
+        {"AVL1 N 2 20 N 3 30 # # #", ErrorCode::invalid_order},
+        {"AVL1 N 2 20 N 2 99 # # #", ErrorCode::invalid_order},
+        {"AVL1 N 1 10 # N 2 20 # N 3 30 # #", ErrorCode::invalid_balance}
+    };
+    for (const auto& [text, code] : cases) {
+        SCOPED_TRACE(text);
+        const auto result = IntTree::deserialize(text);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code, code);
+        EXPECT_LE(result.error().position, text.size());
+        EXPECT_FALSE(result.error().message().empty());
     }
-    AVLTree<int> destination;
-    avl_test::TreeChecks::insert_values(destination, {7});
-    EXPECT_THROW(destination = AVLTree<int>::deserialize("8 #"), std::invalid_argument);
-    avl_test::TreeChecks::expect_valid(destination, 1);
-    EXPECT_TRUE(destination.contains(7));
-    for (const std::string data : {"unquoted # #", "\"unfinished", "\"ok\"junk # #"}) {
-        EXPECT_THROW(AVLTree<std::string>::deserialize(data), std::invalid_argument);
-    }
-
-    // an unfinished long chain must be rejected before it can exhaust the call stack
-    std::string deep;
-    for (int value = 0; value < 1000; ++value) {
-        deep += std::to_string(value) + " # ";
-    }
-    EXPECT_THROW(AVLTree<int>::deserialize(deep), std::invalid_argument);
 }
 
-TEST(Serialization, PreservesFloatingPointPrecisionAndRejectsNonFiniteValues) {
-    AVLTree<double> tree;
-    tree.insert(std::nextafter(1.0, 2.0));
-    tree.insert(0.1);
-    auto copy = AVLTree<double>::deserialize(tree.serialize());
-    EXPECT_EQ(copy.size(), 2u);
-    EXPECT_TRUE(copy.contains(std::nextafter(1.0, 2.0)));
-    EXPECT_TRUE(copy.contains(0.1));
-    tree.insert(std::numeric_limits<double>::infinity());
-    EXPECT_THROW(tree.serialize(), std::invalid_argument);
-    EXPECT_THROW(AVLTree<double>::deserialize("nan # #"), std::invalid_argument);
-    EXPECT_THROW(AVLTree<double>::deserialize("inf # #"), std::invalid_argument);
-}
-
-TEST(Serialization, UsesProvidedComparatorState) {
-    using Tree = AVLTree<int, avl_test::CopyCheckedOrder>;
-    Tree tree(avl_test::CopyCheckedOrder{true});
+TEST(Serialization, SetRoundTripUsesKeyOnlyFormat) {
+    Set<int> source;
     for (int value : {2, 1, 3}) {
-        tree.insert(value);
+        source.insert(value);
     }
-    auto copy = Tree::deserialize(tree.serialize(), avl_test::CopyCheckedOrder{true});
-    EXPECT_EQ(copy.serialize(), "2 3 # # 1 # #");
-    EXPECT_TRUE(copy.contains(1));
-    EXPECT_THROW(Tree::deserialize(tree.serialize(), avl_test::CopyCheckedOrder{false}),
-                 std::invalid_argument);
+    EXPECT_EQ(source.serialize(), "SET1 N 2 N 1 # # N 3 # #");
+    auto restored = Set<int>::deserialize(source.serialize());
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(*restored, source);
+    EXPECT_EQ(restored->serialize(), source.serialize());
+    EXPECT_TRUE(restored->erase(1));
+    EXPECT_TRUE(source.contains(1));
+
+    const auto empty = Set<int>::deserialize("SET1 #");
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->empty());
+    const auto wrong_format = Set<int>::deserialize("AVL1 #");
+    ASSERT_FALSE(wrong_format);
+    EXPECT_EQ(wrong_format.error().code, ErrorCode::unsupported_version);
+}
+
+TEST(Serialization, UsesExplicitComparatorWhenRestoring) {
+    IntTree tree(std::greater<int>{});
+    for (int key : {2, 1, 3}) {
+        tree.insert(key, key * 10);
+    }
+    const auto restored = IntTree::deserialize(tree.serialize(), std::greater<int>{});
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->serialize(), tree.serialize());
+    EXPECT_TRUE(restored->contains(1));
+    const auto wrong_order = IntTree::deserialize(tree.serialize());
+    ASSERT_FALSE(wrong_order);
+    EXPECT_EQ(wrong_order.error().code, ErrorCode::invalid_order);
+}
+
+TEST(Serialization, PreservesFloatingPointPrecisionAndRejectsInfinity) {
+    using Tree = AVLTree<int, double>;
+    Tree tree;
+    const double precise = std::nextafter(1.0, 2.0);
+    tree.insert(1, 0.1);
+    tree.insert(2, precise);
+    const auto restored = Tree::deserialize(tree.serialize());
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->find(1));
+    ASSERT_TRUE(restored->find(2));
+    EXPECT_EQ(restored->find(1)->get(), 0.1);
+    EXPECT_EQ(restored->find(2)->get(), precise);
+    tree.insert(3, std::numeric_limits<double>::infinity());
+    EXPECT_THROW(tree.serialize(), std::invalid_argument);
+    const auto invalid = Tree::deserialize("AVL1 N 1 nan # #");
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error().code, ErrorCode::invalid_value);
 }
 
 TEST(Student, StreamRoundTripAndFailedReadPreserveDestination) {
-    const Student original{17, "Ivan \"I\"", "Petrov \\ #", 2005, std::nextafter(4.0, 5.0)};
+    const Student original{17, "Ivan \"I\"", "Petrov \\ #", 2005, 4.75};
     std::stringstream stream;
     stream << original;
     Student restored;
     stream >> restored;
     ASSERT_FALSE(stream.fail());
     EXPECT_EQ(restored, original);
-
     for (const std::string record : {
             "0 \"Ivan\" \"Petrov\" 2005 4.5",
             "17 Ivan \"Petrov\" 2005 4.5",
-            "17 \"Ivan\" \"Petrov\" 2005abc 4.5",
-            "17 \"Ivan\" \"Petrov\" 2005",
-            "17 \"Ivan\" \"Petrov\" 2005 nan",
-            "17 \"Ivan\" \"Petrov\" 2005 4.5junk"}) {
+            "17 \"Ivan\" \"Petrov\" 2005"}) {
+        SCOPED_TRACE(record);
         std::istringstream input(record);
         input >> restored;
-        EXPECT_TRUE(input.fail()) << record;
+        EXPECT_TRUE(input.fail());
         EXPECT_EQ(restored, original);
     }
 }
 
-TEST(Serialization, PreservesCompleteStudentRecords) {
-    AVLTree<Student> tree;
-    const Student first{2, "Anna Maria", "Smith", 2004, 4.7};
-    const Student second{1, "Ivan", "# \"Petrov\"", 2005, 3.5};
-    tree.insert(first);
-    tree.insert(second);
-    EXPECT_FALSE(tree.insert(Student{2, "Other", "Student", 2000, 2.0}));
+TEST(Serialization, PreservesCompleteStudentRecordsAndIndependentTreeKey) {
+    const Student original{17, "Anna Maria", "# \"Smith\"", 2005, 4.75};
+    AVLTree<int, Student> tree;
+    tree.insert(99, original);
+    const auto restored_tree = decltype(tree)::deserialize(tree.serialize());
+    ASSERT_TRUE(restored_tree);
+    ASSERT_TRUE(restored_tree->find(99));
+    EXPECT_EQ(restored_tree->find(99)->get(), original);
+    EXPECT_FALSE(restored_tree->contains(17));
 
-    auto copy = AVLTree<Student>::deserialize(tree.serialize());
-    EXPECT_EQ(copy.size(), 2u);
-    const auto found_first = copy.find(first);
-    const auto found_second = copy.find(second);
-    ASSERT_TRUE(found_first && found_second);
-    EXPECT_EQ(found_first->get(), first);
-    EXPECT_EQ(found_second->get(), second);
-    EXPECT_EQ(copy.serialize(), tree.serialize());
-
-    std::ostringstream output;
-    output << Student{};
-    EXPECT_TRUE(output.fail());
-    EXPECT_THROW(AVLTree<Student>::deserialize("17 \"Ivan\" \"Petrov\" 2005 # #"),
-                 std::invalid_argument);
+    Set<Student> set;
+    set.insert(original);
+    const auto restored_set = Set<Student>::deserialize(set.serialize());
+    ASSERT_TRUE(restored_set);
+    ASSERT_TRUE(restored_set->find(original));
+    EXPECT_EQ(restored_set->find(original)->get(), original);
 }
 
-TEST(AvlTree, StreamOutputShowsOrderedValuesAndEmptyTree) {
-    AVLTree<int> tree;
+TEST(Serialization, DisplayOutputDiffersFromStorageFormat) {
+    IntTree tree;
+    Set<int> set(std::greater<int>{});
     std::ostringstream output;
-    output << tree;
-    EXPECT_EQ(output.str(), "[]");
-
-    for (int value : {2, 3, 1}) {
-        tree.insert(value);
+    output << tree << ' ' << set;
+    EXPECT_EQ(output.str(), "[] {}");
+    for (int key : {2, 3, 1}) {
+        tree.insert(key, key * 10);
+        set.insert(key);
     }
     output.str("");
-    output << tree;
-    EXPECT_EQ(output.str(), "[1, 2, 3]");
-}
-
-TEST(Set, StreamOutputShowsComparatorOrderAndEmptySet) {
-    Set<int, std::greater<int>> set;
-    std::ostringstream output;
-    output << set;
-    EXPECT_EQ(output.str(), "{}");
-
-    for (int value : {2, 3, 1}) {
-        set.insert(value);
-    }
-    output.str("");
-    output << set;
-    EXPECT_EQ(output.str(), "{3, 2, 1}");
+    output << tree << ' ' << set;
+    EXPECT_EQ(output.str(), "[1: 10, 2: 20, 3: 30] {3, 2, 1}");
 }

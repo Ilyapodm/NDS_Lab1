@@ -10,6 +10,7 @@
 #include <limits>
 #include <ostream>
 #include <sstream>
+#include <type_traits>
 #include <utility>
 
 // these operators work with string and file streams as well as console streams
@@ -21,9 +22,13 @@ inline std::ostream& operator<<(std::ostream& output, const Student& student) {
 
     // build the record separately to preserve the caller's precision and locale
     std::ostringstream record;
+    record.exceptions(std::ios::badbit);
     record.imbue(output.getloc());
-    record << student.id << ' ' << std::quoted(student.first_name) << ' '
-           << std::quoted(student.last_name) << ' ' << student.birth_year << ' '
+    record << student.id << ' ';
+    serialization::write_value(record, student.first_name);
+    record << ' ';
+    serialization::write_value(record, student.last_name);
+    record << ' ' << student.birth_year << ' '
            << std::setprecision(std::numeric_limits<double>::max_digits10)
            << student.average_score;
     if (!record) {

@@ -22,12 +22,10 @@ AVLTree<Key, Value>::AVLTree(comparator_type comp) : comp_(std::move(comp)) {
 }
 
 template <typename Key, typename Value>
-AVLTree<Key, Value>::AVLTree(unconfigured_tag) noexcept {}
-
-template <typename Key, typename Value>
 AVLTree<Key, Value>::AVLTree(const AVLTree& other) requires (copyable)
     : comp_(other.comp_), root_(clone(other.root_)), size_(other.size_) {}
 
+// for Set in uniou_with
 template <typename Key, typename Value>
 AVLTree<Key, Value>::AVLTree(const AVLTree& other, comparator_type comp) requires (copyable)
     : AVLTree(std::move(comp)) {
@@ -37,8 +35,9 @@ AVLTree<Key, Value>::AVLTree(const AVLTree& other, comparator_type comp) require
 
 template <typename Key, typename Value>
 AVLTree<Key, Value>::AVLTree(AVLTree&& other) noexcept
-    : comp_(std::move(other.comp_)), root_(std::move(other.root_)),
-      size_(std::exchange(other.size_, 0)) {
+    : comp_(std::move(other.comp_))
+    , root_(std::move(other.root_))
+    , size_(std::exchange(other.size_, 0)) {
     // A moved std::function has unspecified contents; enforce our empty-source contract.
     other.comp_ = nullptr;
 }
@@ -96,9 +95,8 @@ AVLTree<Key, Value>::key_comp() const noexcept {
 
 template <typename Key, typename Value>
 AVLTree<Key, Value> AVLTree<Key, Value>::empty_like() const {
-    AVLTree result(unconfigured_tag{});
-    result.comp_ = comp_;
-    return result;
+    require_comparator();
+    return AVLTree(comp_);
 }
 
 template <typename Key, typename Value>
@@ -123,26 +121,32 @@ std::size_t AVLTree<Key, Value>::count_nodes(const node_link& link) noexcept {
 template <typename Key, typename Value>
 template <typename K, typename V>
     requires std::constructible_from<Key, K&&>
-          && std::convertible_to<K&, const Key&>
           && std::constructible_from<Value, V&&>
 bool AVLTree<Key, Value>::insert(K&& key, V&& value) {
     require_comparator();
-    // Bind once: exact Key arguments are borrowed, convertible keys are normalized
-    // without moving from the argument before duplicate detection.
-    const Key& lookup_key = key;
-    if (!insert_impl(root_, lookup_key, std::forward<K>(key), std::forward<V>(value))) {
-        return false;
+    // std::remove_cvref_t - removes &, &&, const, volatile; we get a pure type
+    if constexpr (!std::same_as<std::remove_cvref_t<K>, std::remove_cv_t<Key>>
+                  || !std::convertible_to<K&, const Key&>) {
+        // Convert exactly once: lvalue/rvalue conversions may produce different keys.
+        // Normalization may consume the argument even on a duplicate.
+        Key normalized(std::forward<K>(key));
+        return insert(std::move_if_noexcept(normalized), std::forward<V>(value));
+    } else {
+        // For an actual Key, borrow it for lookup and move only when a slot is found.
+        const Key& lookup_key = key;
+        if (!insert_impl(root_, lookup_key, std::forward<K>(key), std::forward<V>(value))) {
+            return false;
+        }
+        ++size_;
+        return true;
     }
-    ++size_;
-    return true;
 }
 
 template <typename Key, typename Value>
 template <typename K, typename V>
-bool AVLTree<Key, Value>::insert_impl(
-    node_link& link, const Key& lookup_key, K&& key, V&& value) {
+bool AVLTree<Key, Value>::insert_impl(node_link& link, const Key& lookup_key, K&& key, V&& value) {
     if (!link) {
-        // Finish allocation and both constructions before publishing the new link.
+        // finish allocation and both constructions before publishing the new link
         link = std::make_unique<node_type>(std::forward<K>(key), std::forward<V>(value));
         return true;
     }
@@ -157,7 +161,7 @@ bool AVLTree<Key, Value>::insert_impl(
     } else {
         return false;
     }
-    // No comparisons or allocations may occur after the recursive call commits.
+
     rebalance(link);
     return true;
 }
@@ -187,6 +191,8 @@ bool AVLTree<Key, Value>::erase_impl(node_link& link, const Key& key) {
         }
     } else {
         auto removed = std::move(link);
+
+        // only one child
         if (!removed->left) {
             link = std::move(removed->right);
             return true;
@@ -209,18 +215,24 @@ bool AVLTree<Key, Value>::erase_impl(node_link& link, const Key& key) {
 template <typename Key, typename Value>
 const typename AVLTree<Key, Value>::node_link&
 AVLTree<Key, Value>::find_link(const Key& key) const {
-    const node_link* current = &root_;
-    while (*current) {
-        const node_type& node = **current;
-        if (comp_(key, node.key)) {
-            current = &node.left;
-        } else if (comp_(node.key, key)) {
-            current = &node.right;
-        } else {
-            break;
-        }
+    return find_link_impl(root_, key);
+}
+
+template <typename Key, typename Value>
+const typename AVLTree<Key, Value>::node_link&
+AVLTree<Key, Value>::find_link_impl(const node_link& link, const Key& key) const {
+    // Return an existing owning link by reference, including an empty child link.
+    if (!link) {
+        return link;
     }
-    return *current;
+    const node_type& node = *link;
+    if (comp_(key, node.key)) {
+        return find_link_impl(node.left, key);
+    }
+    if (comp_(node.key, key)) {
+        return find_link_impl(node.right, key);
+    }
+    return link;
 }
 
 template <typename Key, typename Value>
@@ -246,10 +258,11 @@ bool AVLTree<Key, Value>::contains(const Key& key) const {
 
 template <typename Key, typename Value>
 template <typename Self, typename Action>
-    requires std::same_as<std::remove_cv_t<Self>, AVLTree<Key, Value>>
+    requires std::same_as<std::remove_cv_t<Self>, AVLTree<Key, Value>>  // Match this exact specialization after removing cv qualifiers.
           && std::invocable<Action&,
-               std::conditional_t<std::is_const_v<Self>, const Value&, Value&>>
+               std::conditional_t<std::is_const_v<Self>, const Value&, Value&>>  // set the Value to const or not depending on constance of AVLTree
 bool AVLTree<Key, Value>::with_value(this Self& self, const Key& key, Action&& action) {
+    // C++ 23 wtf are you doing
     // Deduce constness from the object instead of probing both overloads: checking a
     // mutable generic lambda against const Value can itself instantiate an invalid body.
     self.require_comparator();
@@ -257,16 +270,20 @@ bool AVLTree<Key, Value>::with_value(this Self& self, const Key& key, Action&& a
     if (!link) {
         return false;
     }
-    using value_reference = std::conditional_t<std::is_const_v<Self>, const Value&, Value&>;
+    using value_reference = std::conditional_t<std::is_const_v<Self>, const Value&, Value&>;  // Select a reference type at compile time.
     std::invoke(action, static_cast<value_reference>(link->value));
     return true;
 }
 
 template <typename Key, typename Value>
-std::size_t AVLTree<Key, Value>::size() const noexcept { return size_; }
+std::size_t AVLTree<Key, Value>::size() const noexcept {
+    return size_;
+}
 
 template <typename Key, typename Value>
-bool AVLTree<Key, Value>::empty() const noexcept { return size_ == 0; }
+bool AVLTree<Key, Value>::empty() const noexcept {
+    return size_ == 0;
+}
 
 template <typename Key, typename Value>
 void AVLTree<Key, Value>::clear() noexcept {
@@ -363,11 +380,14 @@ void AVLTree<Key, Value>::traverse_impl(
     if (!link) {
         return;
     }
+
     const node_type& node = *link;
-    const bool left_first = order == TraversalOrder::KLP || order == TraversalOrder::LKP
-                         || order == TraversalOrder::LPK;
+
+    const bool left_first = order == TraversalOrder::KLP || order == TraversalOrder::LKP || order == TraversalOrder::LPK;
+
     const auto& first = left_first ? node.left : node.right;
     const auto& second = left_first ? node.right : node.left;
+
     if (order == TraversalOrder::KLP || order == TraversalOrder::KPL) {
         std::invoke(visitor, node.key, node.value);
     }
@@ -402,11 +422,13 @@ void AVLTree<Key, Value>::for_each_bfs(Visitor&& visitor) const {
 }
 
 template <typename Key, typename Value>
-template <typename Predicate> requires std::predicate<Predicate&, const Key&, const Value&>
+template <typename Predicate> requires std::predicate<Predicate&, const Key&, const Value&>  // can be called and return interpred like a bool
 bool AVLTree<Key, Value>::all_of(Predicate&& predicate) const {
     return all_of_impl(root_, predicate);
 }
 
+// we use forwarding reference to accept any types (const/lvalue/rvalue)
+// in impl we simply reuse it by using general references
 template <typename Key, typename Value>
 template <typename Predicate>
 bool AVLTree<Key, Value>::all_of_impl(const node_link& link, Predicate& predicate) {
@@ -414,6 +436,7 @@ bool AVLTree<Key, Value>::all_of_impl(const node_link& link, Predicate& predicat
         return true;
     }
     const node_type& node = *link;
+    // early stop with predicate
     return all_of_impl(node.left, predicate)
         && std::invoke(predicate, node.key, node.value)
         && all_of_impl(node.right, predicate);
@@ -421,8 +444,7 @@ bool AVLTree<Key, Value>::all_of_impl(const node_link& link, Predicate& predicat
 
 template <typename Key, typename Value>
 template <typename Visitor> requires std::invocable<Visitor&, const Key&, const Value&>
-void AVLTree<Key, Value>::for_each_range(
-    const Key& lower, const Key& upper, Visitor&& visitor) const {
+void AVLTree<Key, Value>::for_each_range(const Key& lower, const Key& upper, Visitor&& visitor) const {
     require_comparator();
     if (comp_(upper, lower)) {
         throw std::invalid_argument("reversed key range");
@@ -432,8 +454,7 @@ void AVLTree<Key, Value>::for_each_range(
 
 template <typename Key, typename Value>
 template <typename Visitor>
-void AVLTree<Key, Value>::range_impl(
-    const node_link& link, const Key& lower, const Key& upper, Visitor& visitor) const {
+void AVLTree<Key, Value>::range_impl(const node_link& link, const Key& lower, const Key& upper, Visitor& visitor) const {
     if (!link) {
         return;
     }
@@ -451,8 +472,8 @@ void AVLTree<Key, Value>::range_impl(
 
 template <typename Key, typename Value>
 template <typename Mapper>
-    requires std::is_copy_constructible_v<Key>
-          && (std::is_move_constructible_v<Value> || std::is_copy_constructible_v<Value>)
+    requires std::is_copy_constructible_v<Key>  // keys are copied
+          && (std::is_move_constructible_v<Value> || std::is_copy_constructible_v<Value>) // values are copied or moved
           && std::invocable<Mapper&, const Key&, const Value&>
           && std::same_as<std::invoke_result_t<Mapper&, const Key&, const Value&>, Value>
 AVLTree<Key, Value> AVLTree<Key, Value>::map(Mapper&& mapper) const {
@@ -464,8 +485,7 @@ AVLTree<Key, Value> AVLTree<Key, Value>::map(Mapper&& mapper) const {
 
 template <typename Key, typename Value>
 template <typename Mapper>
-typename AVLTree<Key, Value>::node_link
-AVLTree<Key, Value>::map_impl(const node_link& link, Mapper& mapper) {
+typename AVLTree<Key, Value>::node_link AVLTree<Key, Value>::map_impl(const node_link& link, Mapper& mapper) {
     if (!link) {
         return nullptr;
     }
@@ -497,10 +517,9 @@ AVLTree<Key, Value> AVLTree<Key, Value>::where(Predicate&& predicate) const {
 template <typename Key, typename Value>
 template <typename Accumulator, typename Reducer>
     requires std::invocable<Reducer&, Accumulator&&, const Key&, const Value&>
-          && std::assignable_from<Accumulator&,
+          && std::assignable_from<Accumulator&,  // can do: initial = result
                std::invoke_result_t<Reducer&, Accumulator&&, const Key&, const Value&>>
-Accumulator AVLTree<Key, Value>::reduce(
-    Accumulator initial, Reducer&& reducer, TraversalOrder order) const {
+Accumulator AVLTree<Key, Value>::reduce(Accumulator initial, Reducer&& reducer, TraversalOrder order) const {
     for_each(order, [&](const Key& key, const Value& value) {
         initial = std::invoke(reducer, std::move(initial), key, value);
     });
@@ -514,6 +533,7 @@ AVLTree<Key, Value> AVLTree<Key, Value>::get_subtree(const Key& key) const requi
     if (!link) {
         throw std::out_of_range("subtree root was not found");
     }
+
     auto result = empty_like();
     result.root_ = clone(link);
     result.size_ = count_nodes(link);
@@ -522,13 +542,17 @@ AVLTree<Key, Value> AVLTree<Key, Value>::get_subtree(const Key& key) const requi
 
 template <typename Key, typename Value>
 std::string AVLTree<Key, Value>::serialize() const requires writable {
-    return serialize_with_header("AVL1");
+    // The internal key-only storage uses SET1, so Set needs only the public API.
+    return serialize_with_header(empty_value ? "SET1" : "AVL1");
 }
 
 template <typename Key, typename Value>
 std::string AVLTree<Key, Value>::serialize_with_header(std::string_view header) const
     requires writable {
     std::ostringstream output;
+    // Preserve allocation and stream-buffer exceptions instead of converting badbit
+    // into an ordinary serialization error. failbit still reports invalid values.
+    output.exceptions(std::ios::badbit);
     output.imbue(std::locale::classic());
     output << header << ' ';
     serialize_impl(root_, output);
@@ -561,7 +585,7 @@ void AVLTree<Key, Value>::serialize_impl(const node_link& link, std::ostream& ou
 template <typename Key, typename Value>
 typename AVLTree<Key, Value>::deserialize_result
 AVLTree<Key, Value>::deserialize(std::string_view data, comparator_type comp) requires readable {
-    return deserialize_with_header(data, std::move(comp), "AVL1");
+    return deserialize_with_header(data, std::move(comp), empty_value ? "SET1" : "AVL1");
 }
 
 template <typename Key, typename Value>
@@ -575,6 +599,9 @@ typename AVLTree<Key, Value>::deserialize_result AVLTree<Key, Value>::deserializ
     std::string_view data, comparator_type comp, std::string_view header) requires readable {
     AVLTree result(std::move(comp));
     std::istringstream input{std::string(data)};
+    // Formatted extraction may catch an allocation failure and set badbit.
+    // Rethrow that exception; malformed text uses failbit and remains an expected error.
+    input.exceptions(std::ios::badbit);
     input.imbue(std::locale::classic());
     serialization::skip_space(input);
     const auto start = serialization::position(input);

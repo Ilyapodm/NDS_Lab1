@@ -5,6 +5,8 @@
 
 #include <array>
 
+using IntTree = AVLTree<int, int>;
+
 int run_console_ui();
-void run_tree_ui(AVLTree<int>& tree);
+void run_tree_ui(IntTree& tree);
 void run_set_ui(std::array<Set<int>, 3>& sets);

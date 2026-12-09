@@ -21,12 +21,14 @@ TraversalOrder read_order() {
 
 }  // namespace
 
-void run_tree_ui(AVLTree<int>& tree) {
+void run_tree_ui(IntTree& tree) {
     while (true) {
-        std::cout << "\nAVLTree<int>, элементов: " << tree.size() << '\n';
+        std::cout << "\nAVLTree<int, int>, записей: " << tree.size() << '\n';
+        std::cout << "map и where работают со значениями; map сохраняет ключи.\n";
         ui::print_common_menu();
         std::cout << "20 DFS  21 BFS  22 reduce (строка в выбранном DFS-порядке)\n"
-                  << "23 Извлечь поддерево по значению корня\n";
+                  << "23 Извлечь поддерево по ключу корня\n"
+                  << "24 Изменить значение по ключу  25 Диапазон ключей [от, до]\n";
         const int action = ui::read_value<int>("Действие: ");
         if (action == 0) {
             return;
@@ -37,34 +39,51 @@ void run_tree_ui(AVLTree<int>& tree) {
             }
             switch (action) {
             case 20:
-                tree.for_each(read_order(), [](const int& value) {
-                    std::cout << value << ' ';
+                tree.for_each(read_order(), [](const int& key, const int& value) {
+                    std::cout << key << ':' << value << ' ';
                 });
                 std::cout << '\n';
                 break;
             case 21:
                 std::cout << "BFS: ";
-                tree.for_each_bfs([](const int& value) {
-                    std::cout << value << ' ';
+                tree.for_each_bfs([](const int& key, const int& value) {
+                    std::cout << key << ':' << value << ' ';
                 });
                 std::cout << '\n';
                 break;
             case 22: {
                 const auto order = read_order();
                 const auto joined = tree.reduce(std::string{},
-                    [](std::string text, const int& value) {
-                        return text + std::to_string(value) + " ";
+                    [](std::string text, const int& key, const int& value) {
+                        return text + std::to_string(key) + ":" + std::to_string(value) + " ";
                     }, order);
                 std::cout << "Свёртка: " << joined << '\n';
                 break;
             }
             case 23: {
-                const int key = ui::read_value<int>("Значение корня поддерева: ");
+                const int key = ui::read_value<int>("Ключ корня поддерева: ");
                 // get_subtree creates an independent copy and preserves the original tree
                 const auto subtree = tree.get_subtree(key);
                 std::cout << "Поддерево: " << subtree
                           << "\nРазмер поддерева: " << subtree.size()
                           << "\nСериализация поддерева: " << subtree.serialize() << '\n';
+                break;
+            }
+            case 24: {
+                const int key = ui::read_value<int>("Ключ: ");
+                const int value = ui::read_value<int>("Новое значение: ");
+                const bool changed = tree.with_value(key, [&](int& stored) { stored = value; });
+                std::cout << (changed ? "Значение изменено\n" : "Ключ отсутствует\n");
+                break;
+            }
+            case 25: {
+                const int lower = ui::read_value<int>("От ключа (включительно): ");
+                const int upper = ui::read_value<int>("До ключа (включительно): ");
+                std::cout << "Диапазон: ";
+                tree.for_each_range(lower, upper, [](const int& key, const int& value) {
+                    std::cout << key << ':' << value << ' ';
+                });
+                std::cout << '\n';
                 break;
             }
             default:
