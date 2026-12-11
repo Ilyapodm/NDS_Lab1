@@ -19,7 +19,7 @@ concept DefaultOrdered = requires(const Key& left, const Key& right) {
 template <typename Key, typename Value>
 struct Node {
     Key key;
-    [[no_unique_address]] Value value; // TODO зачем [[no_unique_address]]
+    Value value;
     std::unique_ptr<Node> left;
     std::unique_ptr<Node> right;
     std::size_t height = 1;
